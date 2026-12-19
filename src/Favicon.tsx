@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 
 export const hostOf = (url: string) => { try { return new URL(url).hostname } catch { return url } }
 
@@ -16,6 +16,13 @@ export function Favicon({ url, size = 16 }: { url?: string; size?: number }) {
     const at = cached ? sources.indexOf(cached) : 0
     return at < 0 ? 0 : at
   })
+  // 图标源不通时 2.5 秒退回字母占位，不无限等
+  useEffect(() => {
+    if (i >= sources.length) return
+    const t = setTimeout(() => setI((v) => v + 1), 2500)
+    return () => clearTimeout(t)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [i, host])
   if (!sources.length || i >= sources.length) {
     return (
       <span className="flex shrink-0 items-center justify-center rounded-[4px] bg-neutral-100 font-bold text-neutral-500"
@@ -25,7 +32,7 @@ export function Favicon({ url, size = 16 }: { url?: string; size?: number }) {
     )
   }
   return (
-    <img
+    <img loading="lazy" decoding="async"
       src={sources[i]} width={size} height={size} alt="" draggable={false}
       className="shrink-0 rounded-[4px]"
       style={{ width: size, height: size }}
