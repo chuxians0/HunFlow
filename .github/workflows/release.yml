@@ -56,6 +56,8 @@ jobs:
             echo "- 可选「自启动时最小化」静默启动：开机后最小化到任务栏不弹窗，点任务栏图标恢复。"
             echo "- 卸载时安装包删除自启动注册表项，不残留。"
             echo "- Microsoft 已登录却检测不到修复：逐域名查 login.live.com/live.com/account.microsoft.com/microsoftonline.com 等 cookie 并落每域名项数日志，M 容器无登录 cookie 时回退另一容器，带 cookie 请求账号页以是否跳登录页判定，不误报未登录；登录后自动补检。"
+            echo "- 图层 z 序修复：书签行/搜索/右上角/音乐/歌单永远浮在网页之上，网页层显示后自动把浮层提到最前，书签行不再被网页盖住。"
+            echo "- 账号名字校验再严：拒绝无空格随机 token 串，优先 aria-label 真名字，拿不到显示已登录不摆乱码。"
             echo "- 响应优化：侧栏动画期间 bounds 节流合并（每 50ms 一批、最终矩形必达），bounds 日志限流合并，不再每帧刷屏写文件。"
             echo
             echo "### v1.0.0 全面验证版"

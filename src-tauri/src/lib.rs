@@ -86,6 +86,34 @@ fn reload_chrome_layers(app: AppHandle, kinds: Option<Vec<String>>) -> Result<()
     Ok(())
 }
 
+/// 图层 z 序：bookmark/search/corner/music/playlist 永远在网页层之上。
+/// 池标签 WebView 后创建，天然盖住先创建的浮层图层，书签行滑出
+/// 被网页盖住（真机截图）。每次网页层/书签层显示后，把浮层图层
+/// 按序 SetWindowPos(HWND_TOP) 提到最前，bookmark 最后提、最高。
+fn bring_chrome_layers_to_front(app: &AppHandle) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        };
+        for kind in ["search", "corner", "music", "playlist", "bookmark"] {
+            if let Some(wv) = app.get_webview(kind) {
+                if let Ok(hwnd) = wv.hwnd() {
+                    unsafe {
+                        let _ = SetWindowPos(
+                            HWND(hwnd.0 as *mut core::ffi::c_void),
+                            Some(HWND_TOP), 0, 0, 0, 0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = app;
+}
+
 /// 统一设置子 WebView（网页层 / 搜索 / 书签 / 右上角 / 音乐）的边界与可见性。
 /// 前端布局变化时调用；边界没变直接返回，静止零调用、零重绘。
 #[tauri::command]
@@ -144,6 +172,10 @@ fn webview_set_bounds(
     match applied {
         Ok(()) => {
             state.bounds_applied.lock().unwrap().insert(label.clone(), key);
+            // 网页层或浮层刚显示：浮层图层提到网页之上（书签最高）
+            if visible {
+                bring_chrome_layers_to_front(&app);
+            }
             // bounds 日志限流：侧栏动画时每帧四视图 bounds 刷屏，
             // 写文件本身就是响应慢来源之一。同图层 2 秒内只记一次，
             // 显隐变化必记；被抑制次数合并进下一条。
@@ -1667,6 +1699,28 @@ fn valid_name(raw: &str) -> Option<String> {
         .contains(&low.as_str()) { return None; }
     // 必须含至少一个字母或汉字，不能是纯数字/符号
     if !n.chars().any(|c| c.is_alphabetic()) { return None; }
+    // 拒绝随机 token 串（真机右上角显示 WIy0h3p0_... 这类）：
+    // 无空格、无汉字，含下划线且字母数字混排，或大小写数字
+    // 高频交替的长串，都不是人名。真名字要么有空格/汉字，
+    // 要么是纯字母单词（可带连字符/撇号/点）。
+    let has_cjk = n.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+    if !has_cjk && !n.contains(' ') {
+        let has_digit = n.chars().any(|c| c.is_ascii_digit());
+        let has_underscore = n.contains('_');
+        if has_underscore && has_digit { return None; }
+        if has_underscore && n.chars().count() >= 8 { return None; }
+        if has_digit && n.chars().count() >= 6 { return None; }
+        // 大小写交替 >=3 次的长串视为随机串（如 WIy0h3p0）
+        let mut transitions = 0;
+        let mut prev_upper: Option<bool> = None;
+        for c in n.chars().filter(|c| c.is_ascii_alphabetic()) {
+            let up = c.is_ascii_uppercase();
+            if let Some(pu) = prev_upper { if pu != up { transitions += 1; } }
+            prev_upper = Some(up);
+        }
+        if transitions >= 3 && n.chars().count() >= 8 { return None; }
+        if n.contains("...") || n.ends_with('…') { return None; }
+    }
     Some(n.to_string())
 }
 
