@@ -126,10 +126,24 @@ export type AccountState = {
   fetching: boolean
 }
 const ACCOUNT_KEY = 'hunflow-account'
+// 清理旧版乱码缓存（如名字「/idvp_worker.js」、邮箱「%.@.null」）：
+// 名字像路径/文件名或邮箱不合法时换成占位文案，不再显示乱码。
+export function sanitizeProfile(p: AccountProfile | null): AccountProfile | null {
+  if (!p) return null
+  const emailOk = /^[A-Za-z0-9][A-Za-z0-9._%+-]*[A-Za-z0-9]@[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*\.[A-Za-z]{2,}$/.test(p.email || '')
+    && !/\.(null|localhost|invalid|local)$/i.test(p.email || '')
+  const nameBad = !p.name || /[/\\@%={}<>]/.test(p.name) || /\.(js|css|html?|json|png|jpe?g|svg|ico)$/i.test(p.name)
+  if (!nameBad && (emailOk || !p.email)) return p
+  return {
+    ...p,
+    name: nameBad ? (p.provider === 'microsoft' ? 'Microsoft 账号·已登录' : 'Google 账号·已登录') : p.name,
+    email: emailOk ? p.email : '',
+  }
+}
 export function loadAccountCache(): AccountState {
   try {
     const p = JSON.parse(localStorage.getItem(ACCOUNT_KEY) || 'null')
-    if (p) return { google: p.google || null, microsoft: p.microsoft || null, fetching: false }
+    if (p) return { google: sanitizeProfile(p.google || null), microsoft: sanitizeProfile(p.microsoft || null), fetching: false }
   } catch { /* ignore */ }
   return { google: null, microsoft: null, fetching: false }
 }
