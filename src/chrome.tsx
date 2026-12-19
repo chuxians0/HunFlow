@@ -1,10 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import MusicWidget from './MusicWidget'
+import { MusicBar, PlaylistPanel } from './MusicWidget'
 import { Favicon, hostOf } from './Favicon'
 import {
-  emitTo, flattenBookmarks, inTauri, loadSettings, toUrl,
-  type BmNode, type BookmarkSource, type ChromeState, type Settings,
+  emitTo, flattenBookmarks, inTauri, loadMusic, loadSettings, toUrl,
+  type BmNode, type BookmarkSource, type ChromeState, type MusicAction, type Settings,
 } from './shared'
 import './styles.css'
 
@@ -21,11 +21,15 @@ export type ChromeCallbacks = {
   togglePin: () => void
   openSettings: (page: string) => void
   showBookmarks: () => void
+  keepBookmarks: () => void
   hideBookmarks: () => void
   history: (action: 'back' | 'forward' | 'reload') => void
   winAction: (action: 'min' | 'max' | 'close') => void
   closeNotif: () => void
   reportHeight: (kind: string, height: number, wide?: boolean) => void
+  musicAct: (a: MusicAction) => void
+  togglePlaylist: () => void
+  closePlaylist: () => void
 }
 
 const animClass = (s: Settings) => (!s.macAnim ? 'no-anim' : s.reduceMotion ? 'reduce-motion' : '')
@@ -250,6 +254,7 @@ export function BookmarkChrome(props: { state: ChromeState; cb: ChromeCallbacks 
         ref={stripRef}
         className="anim-fade absolute top-0 right-0 left-0 flex h-[42px] items-center gap-1 border-b px-2"
         style={{ background: 'var(--panel)', borderColor: 'var(--border)', borderRadius: '12px 12px 0 0' }}
+        onMouseEnter={() => cb.keepBookmarks()}
         onMouseLeave={() => { if (!openFolder) cb.hideBookmarks() }}
       >
         <button
@@ -399,6 +404,8 @@ function ChromeLayer({ kind }: { kind: string }) {
     activeUrl: '',
     recent: [],
     notif: null,
+    music: loadMusic(),
+    playlistOpen: false,
   }))
 
   useEffect(() => {
@@ -420,25 +427,31 @@ function ChromeLayer({ kind }: { kind: string }) {
     togglePin: () => emitTo('main', 'chrome-toggle-pin', {}),
     openSettings: (page) => emitTo('main', 'chrome-open-settings', { page }),
     showBookmarks: () => emitTo('main', 'chrome-bookmark-show', {}),
+    keepBookmarks: () => emitTo('main', 'chrome-bookmark-keep', {}),
     hideBookmarks: () => emitTo('main', 'chrome-bookmark-hide', {}),
     history: (action) => emitTo('main', 'chrome-history', { action }),
     winAction: (action) => emitTo('main', 'chrome-win', { action }),
     closeNotif: () => emitTo('main', 'chrome-notif-close', {}),
     reportHeight: (k, height, wide) => emitTo('main', 'chrome-size', { kind: k, height, wide: !!wide }),
+    musicAct: (a) => emitTo('main', 'chrome-music', a),
+    togglePlaylist: () => emitTo('main', 'chrome-playlist-toggle', {}),
+    closePlaylist: () => emitTo('main', 'chrome-playlist-close', {}),
   }
 
   if (kind === 'search') return <SearchChrome state={state} cb={cb} />
   if (kind === 'bookmark') return <BookmarkChrome state={state} cb={cb} />
   if (kind === 'corner') return <CornerChrome state={state} cb={cb} />
-  return (
-    <div data-theme={state.settings.theme} className={animClass(state.settings)} style={{ height: '100%' }}>
-      <MusicWidget
-        settings={state.settings}
-        openUrl={(url, title) => cb.openNew(url, title)}
-        onLayout={(height, wide) => cb.reportHeight('music', height, wide)}
-      />
-    </div>
-  )
+  const musicProps = {
+    settings: state.settings,
+    music: state.music,
+    playlistOpen: state.playlistOpen,
+    act: cb.musicAct,
+    togglePlaylist: cb.togglePlaylist,
+    closePlaylist: cb.closePlaylist,
+    openUnique: (url: string, title: string) => cb.openNew(url, title),
+  }
+  if (kind === 'playlist') return <PlaylistPanel {...musicProps} />
+  return <MusicBar {...musicProps} />
 }
 
 const kind = location.hash.replace('#', '') || new URLSearchParams(location.search).get('kind')
