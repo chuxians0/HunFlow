@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { inTauri, invoke, loadSettings, saveSettings, type Settings } from './shared'
+import MusicWidget, { type MusicRect } from './MusicWidget'
 
 type Tab = { id: string; title: string; url: string; pinned: boolean }
 type BmNode = { name: string; url?: string; children?: BmNode[] }
@@ -19,6 +20,38 @@ function toUrl(input: string, engine: Settings['engine']): string {
     : `https://www.bing.com/search?q=${encodeURIComponent(s)}`
 }
 
+// 真实网站图标：优先站点自己的 /favicon.ico，失败再用 Google favicon 服务
+// 按域名取真实图标，最后才退回字母占位。成功来源记入 localStorage 缓存。
+function Favicon({ url, size = 16 }: { url?: string; size?: number }) {
+  const host = url ? hostOf(url) : ''
+  const sources = url && /^https?:\/\//i.test(url)
+    ? [`${new URL(url).origin}/favicon.ico`,
+       `https://www.google.com/s2/favicons?domain=${host}&sz=64`,
+       `https://icons.duckduckgo.com/ip3/${host}.ico`]
+    : []
+  const [i, setI] = useState(() => {
+    const cached = host && localStorage.getItem(`hunflow-favicon-${host}`)
+    return cached ? sources.indexOf(cached) : 0
+  })
+  if (!sources.length || i < 0 || i >= sources.length) {
+    return (
+      <span className="flex shrink-0 items-center justify-center rounded-[4px] bg-neutral-100 font-bold text-neutral-500"
+        style={{ width: size, height: size, fontSize: size * 0.62 }}>
+        {(host.replace(/^www\./, '')[0] || '·').toUpperCase()}
+      </span>
+    )
+  }
+  return (
+    <img
+      src={sources[i]} width={size} height={size} alt="" draggable={false}
+      className="shrink-0 rounded-[4px]"
+      style={{ width: size, height: size }}
+      onLoad={() => { if (host) localStorage.setItem(`hunflow-favicon-${host}`, sources[i]) }}
+      onError={() => setI(i + 1)}
+    />
+  )
+}
+
 export default function App() {
   const [settings, setSettings] = useState<Settings>(loadSettings)
   const [tabs, setTabs] = useState<Tab[]>(() => {
@@ -36,10 +69,12 @@ export default function App() {
   const [editing, setEditing] = useState(false)
   const [bmOpen, setBmOpen] = useState(false)
   const [bookmarks, setBookmarks] = useState<Bookmarks | null>(null)
-  const [openFolder, setOpenFolder] = useState<string | null>(null)
+  const [openFolder, setOpenFolder] = useState<{ key: string; node: BmNode; x: number } | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(() => new URLSearchParams(location.search).has('settings'))
   const [settingsPage, setSettingsPage] = useState(() => new URLSearchParams(location.search).get('settings') || '通用')
   const [notif, setNotif] = useState<null | { title: string; body: string }>(null)
+  const [musicRect, setMusicRect] = useState<MusicRect | null>(null)
+  const [navError, setNavError] = useState<string | null>(null)
   const contentRef = useRef<HTMLDivElement>(null)
   const active = tabs.find((t) => t.id === activeId) || tabs[0]
   const isBlank = !active?.url
@@ -48,9 +83,6 @@ export default function App() {
     setSettings((prev) => {
       const next = { ...prev, ...patch }
       saveSettings(next)
-      if (inTauri) {
-        import('@tauri-apps/api/event').then(({ emitTo }) => emitTo('music', 'settings-changed', next).catch(() => {}))
-      }
       return next
     })
   }, [])
@@ -74,7 +106,10 @@ export default function App() {
     setTabs((ts) => ts.map((t) => (t.id === tabId ? { ...t, url, title: title || hostOf(url) } : t)))
     setActiveId(tabId)
     setSettingsOpen(false)
-    if (inTauri) invoke('content_navigate', { url }).catch(() => {})
+    if (inTauri) invoke('content_navigate', { url }).then(() => setNavError(null)).catch((e) => {
+      setNavError(`程序内打开失败：${e}。已停留在程序内，不会跳转外部浏览器。`)
+      setTimeout(() => setNavError(null), 6000)
+    })
   }, [])
 
   const openInNewTab = useCallback((url: string, title?: string) => {
@@ -87,11 +122,27 @@ export default function App() {
   const syncBounds = useCallback(() => {
     if (!inTauri || !contentRef.current) return
     const r = contentRef.current.getBoundingClientRect()
+    // 原生子 WebView 会盖住 HTML 浮层：音乐组件与网页区重叠时，
+    // 把网页区从组件所在一侧内缩让位（类似收藏行推开网页），收起/移开后恢复。
+    let { x, y, width, height } = { x: r.x, y: r.y, width: r.width, height: r.height }
+    if (musicRect && active?.url && !settingsOpen) {
+      const overlapX = musicRect.x + musicRect.w > r.x + 8 && musicRect.x < r.right - 8
+      const overlapY = musicRect.y + musicRect.h > r.y + 8 && musicRect.y < r.bottom - 8
+      if (overlapX && overlapY) {
+        if (musicRect.y + musicRect.h / 2 > r.y + r.height / 2) {
+          height = Math.max(200, musicRect.y - 12 - r.y)
+        } else {
+          const inset = musicRect.y + musicRect.h + 12 - r.y
+          y = r.y + inset
+          height = Math.max(200, r.height - inset)
+        }
+      }
+    }
     invoke('content_set_bounds', {
-      x: r.x, y: r.y, width: r.width, height: r.height,
+      x, y, width, height,
       visible: !settingsOpen && !!active?.url,
     }).catch(() => {})
-  }, [settingsOpen, active?.url])
+  }, [settingsOpen, active?.url, musicRect])
 
   useEffect(() => {
     syncBounds()
@@ -115,11 +166,34 @@ export default function App() {
     return () => uns.forEach((u) => u())
   }, [activeId, openInNewTab])
 
+  // 主界面里任何 <a href> / window.open 一律转程序内新标签，绝不跳外部浏览器
+  useEffect(() => {
+    const onClick = (e: MouseEvent) => {
+      const a = (e.target as HTMLElement).closest?.('a[href]') as HTMLAnchorElement | null
+      if (!a) return
+      const href = a.getAttribute('href') || ''
+      if (/^https?:\/\//i.test(href)) {
+        e.preventDefault()
+        openInNewTab(href, hostOf(href))
+      } else if (href && !href.startsWith('#')) {
+        e.preventDefault()
+      }
+    }
+    const origOpen = window.open
+    window.open = ((url?: string | URL) => {
+      const u = String(url || '')
+      if (/^https?:\/\//i.test(u)) openInNewTab(u, hostOf(u))
+      return null
+    }) as typeof window.open
+    document.addEventListener('click', onClick, true)
+    return () => { document.removeEventListener('click', onClick, true); window.open = origOpen }
+  }, [openInNewTab])
+
   // 切换标签时子 WebView 跟随导航（v0.1 单子 WebView，标签保留各自网址）
   const switchTab = (t: Tab) => {
     setActiveId(t.id)
     setSettingsOpen(false)
-    if (t.url && inTauri) invoke('content_navigate', { url: t.url }).catch(() => {})
+    if (t.url && inTauri) invoke('content_navigate', { url: t.url }).catch((e) => setNavError(`程序内打开失败：${e}`))
   }
 
   useEffect(() => {
@@ -147,7 +221,7 @@ export default function App() {
     setTabs((ts) => {
       const next = ts.filter((t) => t.id !== id)
       if (!next.length) { const t = blankTab(); setActiveId(t.id); return [t] }
-      if (id === activeId) { setActiveId(next[0].id); if (next[0].url && inTauri) invoke('content_navigate', { url: next[0].url }).catch(() => {}) }
+      if (id === activeId) { setActiveId(next[0].id); if (next[0].url && inTauri) invoke('content_navigate', { url: next[0].url }).catch((e) => setNavError(`程序内打开失败：${e}`)) }
       return next
     })
   }
@@ -194,38 +268,69 @@ export default function App() {
     </div>
   )
 
+  const openBookmark = (n: BmNode) => {
+    if (!n.url) return
+    navigate(active.id, n.url, n.name)
+    setBmOpen(false)
+    setOpenFolder(null)
+  }
+
+  // Chrome 书签栏式下拉：纯白菜单、圆角、阴影、真实图标+标题一行、
+  // 悬停高亮、过长滚动、子文件夹右箭头飞出子菜单。
+  const bmMenu = (nodes: BmNode[]): React.ReactNode => (
+    <div className="anim-fade max-h-[70vh] w-[330px] overflow-y-auto rounded-xl border border-neutral-200 bg-white py-1.5 shadow-[0_16px_44px_rgba(0,0,0,.18)]">
+      {nodes.length === 0 && <div className="px-4 py-2 text-[13px] text-neutral-400">这个文件夹是空的</div>}
+      {nodes.map((n, i) => (
+        <div key={i} className="group/sub relative">
+          <button
+            onClick={() => { if (!n.children) openBookmark(n) }}
+            className="flex w-full items-center gap-2.5 px-4 py-[7px] text-left text-[13px] text-neutral-800 hover:bg-neutral-100 active:bg-neutral-200"
+          >
+            {n.children
+              ? <span className="shrink-0 text-[15px] leading-none">📁</span>
+              : <Favicon url={n.url} size={16} />}
+            <span className="min-w-0 flex-1 truncate">{n.name}</span>
+            {n.children && <span className="shrink-0 text-[11px] text-neutral-400">›</span>}
+          </button>
+          {n.children && (
+            <div className="invisible absolute top-0 left-full z-10 pl-1 opacity-0 transition-opacity group-hover/sub:visible group-hover/sub:opacity-100">
+              {bmMenu(n.children)}
+            </div>
+          )}
+        </div>
+      ))}
+    </div>
+  )
+
   const bmRow = (row: { key: string; label: string; nodes: BmNode[] }) => (
-    <div key={row.key} className="border-b border-neutral-100 last:border-0">
+    <div key={row.key} className="relative border-b border-neutral-100 last:border-0">
       <div className="scroll-thin flex h-[38px] items-center gap-1 overflow-x-auto px-3 whitespace-nowrap">
         <span className="mr-2 shrink-0 text-[13px] font-semibold">{row.label}</span>
         {row.nodes.length === 0 && <span className="text-[13px] text-neutral-400">没有读到收藏（见设置里的说明）</span>}
         {row.nodes.map((n, i) => (
           <button
             key={i}
-            onClick={() => {
-              if (n.children) setOpenFolder(openFolder === `${row.key}-${i}` ? null : `${row.key}-${i}`)
-              else if (n.url) { navigate(active.id, n.url, n.name); setBmOpen(false) }
+            onClick={(e) => {
+              if (n.children) {
+                const key = `${row.key}-${i}`
+                const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
+                setOpenFolder(openFolder?.key === key ? null : { key, node: n, x: rect.left })
+              } else openBookmark(n)
             }}
-            className={`flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[13px] text-neutral-700 hover:bg-neutral-100 ${openFolder === `${row.key}-${i}` ? 'bg-neutral-100 font-semibold' : ''}`}
+            className={`flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[13px] text-neutral-700 hover:bg-neutral-100 active:bg-neutral-200 ${openFolder?.key === `${row.key}-${i}` ? 'bg-neutral-100 font-semibold' : ''}`}
           >
-            <span>{n.children ? '📁' : '🔖'}</span>{n.name}{n.children ? <span className="text-[10px] text-neutral-400">▾</span> : null}
+            {n.children
+              ? <span className="text-[14px] leading-none">📁</span>
+              : <Favicon url={n.url} size={16} />}
+            {n.name}{n.children ? <span className="text-[10px] text-neutral-400">▾</span> : null}
           </button>
         ))}
       </div>
-      {row.nodes.map((n, i) => openFolder === `${row.key}-${i}` && n.children && (
-        <div key={`sub-${i}`} className="anim-slide-down flex flex-wrap gap-1 border-t border-neutral-50 bg-neutral-50/60 px-4 py-2">
-          {n.children.map((c, j) => (
-            <button
-              key={j}
-              onClick={() => { if (c.url) { navigate(active.id, c.url, c.name); setBmOpen(false); setOpenFolder(null) } }}
-              className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[13px] text-neutral-700 hover:bg-white"
-            >
-              <span>{c.children ? '📁' : '🔖'}</span>{c.name}
-            </button>
-          ))}
-          {n.children.length === 0 && <span className="text-[13px] text-neutral-400">这个文件夹是空的</span>}
+      {openFolder && openFolder.key.startsWith(`${row.key}-`) && openFolder.node.children && (
+        <div className="absolute top-[40px] z-30" style={{ left: Math.min(openFolder.x, window.innerWidth - 350) }}>
+          {bmMenu(openFolder.node.children)}
         </div>
-      ))}
+      )}
     </div>
   )
 
@@ -235,7 +340,9 @@ export default function App() {
       onClick={() => switchTab(t)}
       className={`tab-row group flex cursor-pointer items-center gap-2.5 rounded-xl px-3 py-2.5 text-sm ${t.id === activeId && !settingsOpen ? 'active border border-neutral-200 bg-white font-semibold shadow-sm' : 'border border-transparent text-neutral-700 hover:bg-neutral-50'}`}
     >
-      <span className="flex size-6 shrink-0 items-center justify-center rounded-md border border-neutral-200 bg-white text-[11px] font-bold">{faviconLetter(t)}</span>
+      {t.url
+        ? <Favicon url={t.url} size={20} />
+        : <span className="flex size-6 shrink-0 items-center justify-center rounded-md border border-neutral-200 bg-white text-[11px] font-bold">{faviconLetter(t)}</span>}
       <span className="min-w-0 flex-1 truncate">{t.title}</span>
       <span className="tab-actions flex shrink-0 items-center gap-1">
         <button
@@ -249,12 +356,22 @@ export default function App() {
   )
 
   return (
-    <div className={`flex h-full flex-col bg-white ${animClass}`} style={{ '--anim-dur': animDur } as React.CSSProperties}>
+    <div className={`relative flex h-full flex-col overflow-hidden bg-white ${animClass}`} style={{ '--anim-dur': animDur } as React.CSSProperties}>
       {/* 顶部：单行自定义标题栏 + 搜索/链接栏 */}
       <header
         className="flex h-[62px] shrink-0 items-center gap-3 border-b border-neutral-100 px-4"
-        data-tauri-drag-region
-        onDoubleClick={() => winAction('max')}
+        onMouseDown={async (e) => {
+          // 只有点在标题栏空白处才拖窗；按钮/输入框等可点击元素一律放行
+          if ((e.target as HTMLElement).closest('button, input, a, [data-nodrag]')) return
+          if (inTauri) {
+            const { getCurrentWindow } = await import('@tauri-apps/api/window')
+            getCurrentWindow().startDragging().catch(() => {})
+          }
+        }}
+        onDoubleClick={(e) => {
+          if ((e.target as HTMLElement).closest('button, input, a')) return
+          winAction('max')
+        }}
         onMouseEnter={() => { if (settings.bookmarkMode === 'auto' && !isBlank) setBmOpen(true) }}
       >
         {settings.winBtnPos === 'left' && winButtons}
@@ -376,6 +493,17 @@ export default function App() {
           </main>
         </div>
       )}
+      <MusicWidget
+        settings={settings}
+        openUrl={(url, title) => openInNewTab(url, title)}
+        onRect={(r) => setMusicRect((prev) =>
+          prev && r && prev.x === r.x && prev.y === r.y && prev.w === r.w && prev.h === r.h ? prev : r)}
+      />
+      {navError && (
+        <div className="anim-fade absolute bottom-6 left-1/2 z-40 max-w-[640px] -translate-x-1/2 rounded-2xl bg-neutral-900 px-5 py-3 text-sm text-white shadow-xl">
+          {navError}
+        </div>
+      )}
     </div>
   )
 }
@@ -491,7 +619,7 @@ function SettingsPage(props: {
               {(props.bookmarks?.notes || []).map((n, i) => <p key={i} className="py-1 text-[13px] text-neutral-400">{n}</p>)}
             </Card>
             <Card title="音乐组件">
-              <Row title="显示音乐组件" desc="液态玻璃悬浮组件，可拖到页面任意位置"><Switch on={s.musicEnabled} onChange={(v) => update({ musicEnabled: v })} /></Row>
+              <Row title="显示音乐组件" desc="液态玻璃组件，内嵌在主窗口里，可拖到窗口任意位置"><Switch on={s.musicEnabled} onChange={(v) => update({ musicEnabled: v })} /></Row>
               <Row title="液态玻璃强度" desc="太透看不清歌词就往左调实一点">
                 <input type="range" min={0} max={1} step={0.05} value={s.glassIntensity} onChange={(e) => update({ glassIntensity: Number(e.target.value) })} className="w-44 accent-neutral-900" />
               </Row>
@@ -559,7 +687,7 @@ function SettingsPage(props: {
 
           {page === '关于' && <>
             <Card title="混流 HunFlow" desc="极简标签页软件：左侧标签、收藏行自动隐藏、程序内打开网站、液态玻璃音乐组件。">
-              <Row title="版本"><span className="mono text-sm">v0.1.0</span></Row>
+              <Row title="版本"><span className="mono text-sm">v0.1.1</span></Row>
               <Row title="名字" desc="混流 HunFlow，以混屿的「混」起名"><span /></Row>
               <Row title="归属"><span className="text-sm">© 2026 混屿工作室 · chuxians</span></Row>
               <Row title="说明" desc="个人开源项目，完全免费。收费卖本工具的一律是骗子，请只从官方仓库下载。"><span /></Row>
