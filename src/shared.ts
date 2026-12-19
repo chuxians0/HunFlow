@@ -10,6 +10,7 @@ export type Settings = {
   saveLoginState: boolean
   bookmarkMode: 'auto' | 'always' | 'never'
   bookmarkRows: 'all' | 'google' | 'microsoft' | 'hidden'
+  bookmarkPinned: boolean // 右上角标签按钮固定收藏行
   winBtnPos: 'left' | 'right'
   winBtnStyle: 'mac' | 'windows'
   macAnim: boolean
@@ -38,6 +39,7 @@ export const defaultSettings: Settings = {
   saveLoginState: true,
   bookmarkMode: 'auto',
   bookmarkRows: 'all',
+  bookmarkPinned: false,
   winBtnPos: 'left',
   winBtnStyle: 'mac',
   macAnim: true,
