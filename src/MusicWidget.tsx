@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import {
   allSongs, resolveQishuiShare,
-  type MusicAction, type MusicState, type Settings, type Song,
+  type LyricLine, type MusicAction, type MusicState, type Settings, type Song,
 } from './shared'
 
 // 音乐 v0.1.6：
@@ -25,6 +25,84 @@ export type MusicProps = {
 
 const fmt = (n: number) =>
   `${String(Math.floor(n / 60)).padStart(2, '0')}:${String(Math.floor(n % 60)).padStart(2, '0')}`
+
+
+// ---------- 一行歌词平滑扫光 ----------
+// 旧版逐字 span 硬切换 + 时间 500ms 一跳，末字突然变淡很生硬。
+// 新版：requestAnimationFrame 连续插值播放时间（真实音频直接读
+// audio.currentTime，示例/汽水本机用粗粒度时间外推并柔和校正），
+// 整行文字用线性渐变背景裁剪，按句内进度百分比连续扫光，
+// 扫光边缘留约 1.5 个字的柔和过渡带；换行淡入上移。
+// 减少动态/关闭动画时退回整行高亮，不跑 rAF。
+function SmoothLyric(props: {
+  lines: LyricLine[]
+  timeMs: number
+  playing: boolean
+  reduceMotion: boolean
+  getExactMs?: () => number | null
+  emptyText: string
+}) {
+  const { lines, timeMs, playing, reduceMotion, getExactMs, emptyText } = props
+  const [smoothMs, setSmoothMs] = useState(timeMs)
+  const smoothRef = useRef(timeMs)
+  const anchorRef = useRef({ ms: timeMs, stamp: performance.now() })
+  const exactRef = useRef(getExactMs)
+  exactRef.current = getExactMs
+
+  // 粗粒度时间（500ms 一跳）到达时只更新锚点，不直接跳显示值
+  useEffect(() => {
+    anchorRef.current = { ms: timeMs, stamp: performance.now() }
+    if (!playing || reduceMotion) { smoothRef.current = timeMs; setSmoothMs(timeMs) }
+  }, [timeMs, playing, reduceMotion])
+
+  useEffect(() => {
+    if (!playing || reduceMotion) return
+    let raf = 0
+    let last = performance.now()
+    const tick = (now: number) => {
+      const dt = Math.min(100, now - last)
+      last = now
+      const exact = exactRef.current?.()
+      const target = exact != null && Number.isFinite(exact)
+        ? exact
+        : anchorRef.current.ms + (now - anchorRef.current.stamp)
+      const diff = target - smoothRef.current
+      // 大跳变（切歌/拖动）直接吸附，小误差柔和逼近，不硬跳
+      smoothRef.current = Math.abs(diff) > 2000
+        ? target
+        : smoothRef.current + diff * Math.min(1, dt / 70)
+      setSmoothMs(smoothRef.current)
+      raf = requestAnimationFrame(tick)
+    }
+    raf = requestAnimationFrame(tick)
+    return () => cancelAnimationFrame(raf)
+  }, [playing, reduceMotion])
+
+  const t = reduceMotion || !playing ? timeMs : smoothMs
+  const line = lines.find((l) => t >= l.startMs && t < l.endMs)
+    || [...lines].reverse().find((l) => t >= l.startMs)
+    || lines[0]
+  if (!line) return <span style={{ color: 'var(--muted)' }}>{emptyText}</span>
+  if (reduceMotion) {
+    return <span key={`${line.startMs}-${line.text}`} style={{ color: 'var(--text)' }}>{line.text}</span>
+  }
+  const span = Math.max(1, line.endMs - line.startMs)
+  const pct = Math.min(100, Math.max(0, ((t - line.startMs) / span) * 100))
+  // 柔和过渡带约 1.5 个字宽
+  const feather = Math.min(12, Math.max(3, 150 / Math.max(1, [...line.text].length)))
+  const from = Math.max(0, pct - feather)
+  const to = Math.min(100, pct + feather)
+  return (
+    <span key={`${line.startMs}-${line.text}`} className="lyric-line-in inline-block max-w-full">
+      <span
+        className="lyric-sweep"
+        style={{
+          backgroundImage: `linear-gradient(90deg, var(--text) ${from}%, var(--muted) ${to}%)`,
+        }}
+      >{line.text}</span>
+    </span>
+  )
+}
 
 // ---------- 底部状态栏（恒定 40 高） ----------
 export function MusicBar(props: MusicProps) {
@@ -88,12 +166,6 @@ export function MusicBar(props: MusicProps) {
   if (settings.musicEnabled && soda) {
     const pos = Math.min(soda.duration || Infinity, soda.position + (soda.playing ? sodaTick : 0))
     const posMs = pos * 1000
-    const sline = soda.lyrics.find((l) => posMs >= l.startMs && posMs < l.endMs)
-      || [...soda.lyrics].reverse().find((l) => posMs >= l.startMs)
-    const schars = sline ? [...sline.text] : []
-    const slit = sline
-      ? Math.floor(schars.length * Math.min(1, Math.max(0, (posMs - sline.startMs) / Math.max(1, sline.endMs - sline.startMs))))
-      : 0
     return (
       <div data-theme={settings.theme} className="relative h-full w-full">
         <div className="absolute right-0 bottom-0 left-0 flex h-[40px] items-center gap-4 px-3.5"
@@ -113,9 +185,9 @@ export function MusicBar(props: MusicProps) {
             </span>
           </div>
           <div className="min-w-0 flex-1 truncate text-center text-[13.5px] font-semibold tracking-wide">
-            {schars.length ? schars.map((c, i) => (
-              <span key={i} style={{ color: i < slit ? 'var(--text)' : 'var(--muted)' }}>{c}</span>
-            )) : <span style={{ color: 'var(--muted)' }}>暂无歌词（缓存里没有这首的词）</span>}
+<SmoothLyric lines={soda.lyrics} timeMs={posMs} playing={soda.playing}
+              reduceMotion={settings.reduceMotion || !settings.macAnim}
+              emptyText="暂无歌词（缓存里没有这首的词）" />
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
             <button title="上一首" onClick={() => act({ type: 'sodaControl', action: 'prev' })} className="btn">⏮</button>
@@ -145,12 +217,6 @@ export function MusicBar(props: MusicProps) {
   // 一行歌词：按当前时间找句，句内逐字高亮
   const lines = song.lyrics || []
   const timeMs = song.demo ? progress * (lines[0]?.endMs || 30000) : time * 1000
-  const line = lines.find((l) => timeMs >= l.startMs && timeMs < l.endMs)
-    || [...lines].reverse().find((l) => timeMs >= l.startMs)
-    || lines[0]
-  const chars = line ? [...line.text] : []
-  const lineSpan = line ? Math.max(1, line.endMs - line.startMs) : 1
-  const lit = line ? Math.floor(chars.length * Math.min(1, Math.max(0, (timeMs - line.startMs) / lineSpan))) : 0
 
   return (
     <div data-theme={settings.theme} className="relative h-full w-full">
@@ -222,9 +288,13 @@ export function MusicBar(props: MusicProps) {
             <>
               <div className="truncate text-center text-[13.5px] font-semibold tracking-wide transition-opacity duration-200"
                 style={{ opacity: hover ? 0.15 : 1 }}>
-                {chars.length ? chars.map((c, i) => (
-                  <span key={i} style={{ color: i < lit ? 'var(--text)' : 'var(--muted)' }}>{c}</span>
-                )) : <span style={{ color: 'var(--muted)' }}>暂无歌词</span>}
+<SmoothLyric lines={lines} timeMs={timeMs} playing={music.playing}
+                  reduceMotion={settings.reduceMotion || !settings.macAnim}
+                  getExactMs={song.demo ? undefined : () => {
+                    const a = audioRef.current
+                    return a && a.dataset.songId === song.id ? a.currentTime * 1000 : null
+                  }}
+                  emptyText="暂无歌词" />
               </div>
               <div className="absolute inset-0 flex items-center justify-center gap-1.5 transition-opacity duration-200"
                 style={{ opacity: hover ? 1 : 0, pointerEvents: hover ? 'auto' : 'none' }}>
