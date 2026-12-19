@@ -85,6 +85,46 @@ export default function App() {
   }, [])
   useEffect(() => { fetchAccount() }, [fetchAccount])
   const [browserSync, setBrowserSync] = useState<BrowserSyncState>(emptyBrowserSync)
+  const [cacheBytes, setCacheBytes] = useState<number | null>(null)
+  const [cacheBanner, setCacheBanner] = useState(false)
+  const fmtBytes = (n: number) => n >= 1024 ** 3
+    ? `${(n / 1024 ** 3).toFixed(2)} GB`
+    : n >= 1024 ** 2 ? `${(n / 1024 ** 2).toFixed(1)} MB` : `${Math.round(n / 1024)} KB`
+  const refreshCacheInfo = useCallback(async () => {
+    if (!inTauri) {
+      if (new URLSearchParams(location.search).has('seed-cache')) {
+        setCacheBytes(1.24 * 1024 ** 3)
+        setCacheBanner(true)
+      }
+      return
+    }
+    try {
+      const r = await invoke<{ cacheBytes: number; overThreshold: boolean }>('cache_info')
+      setCacheBytes(r.cacheBytes)
+      if (r.overThreshold) setCacheBanner(true)
+    } catch { /* ignore */ }
+  }, [])
+  useEffect(() => { refreshCacheInfo() }, [refreshCacheInfo])
+  const clearCache = useCallback(async (reloadPage = false) => {
+    if (!inTauri) {
+      setCacheBytes(0)
+      setCacheBanner(false)
+      setNavError('已清理缓存，释放 1.24 GB（网页预览种子数据）。登录状态、书签、歌单、设置未动。')
+      setTimeout(() => setNavError(null), 6000)
+      return
+    }
+    try {
+      const r = await invoke<{ freedBytes: number; remainingBytes: number; skipped: number }>('clear_cache')
+      setCacheBytes(r.remainingBytes)
+      setCacheBanner(false)
+      setNavError(`已清理缓存，释放 ${fmtBytes(r.freedBytes)}${r.skipped ? `，${r.skipped} 个占用文件跳过` : ''}。登录状态、书签、歌单、设置未动。`)
+      setTimeout(() => setNavError(null), 6000)
+      if (reloadPage) invoke('content_history', { action: 'reload' }).catch(() => {})
+    } catch (e) {
+      setNavError(`清理缓存失败：${e}`)
+      setTimeout(() => setNavError(null), 6000)
+    }
+  }, [])
   const syncKey = `${settings.syncHistory}|${settings.msSyncHistory}|${settings.syncTabs}|${settings.msSyncTabs}`
   const fetchBrowserSync = useCallback(async () => {
     if (!inTauri) {
@@ -617,6 +657,7 @@ export default function App() {
       reg(await listen<{ action: string }>('chrome-history', (e) => {
         invoke('content_history', { action: e.payload.action }).catch(() => {})
       }))
+      reg(await listen('chrome-clear-cache-reload', () => { clearCache(true) }))
       reg(await listen<{ action: 'min' | 'max' | 'close' }>('chrome-win', (e) => winAction(e.payload.action)))
       reg(await listen('chrome-notif-close', () => setNotif(null)))
       reg(await listen<{ kind: string; height: number; wide: boolean }>('chrome-size', (e) => {
@@ -624,7 +665,7 @@ export default function App() {
       }))
     })()
     return () => { cancelled = true; uns.forEach((u) => u()) }
-  }, [activeId, active?.url, openInNewTab, openSmart, openUnique, musicAct, syncNetease, fetchAccount, togglePlaylist, update, settings.bookmarkPinned, settings.bookmarkMode, broadcast, winAction])
+  }, [activeId, active?.url, openInNewTab, openSmart, openUnique, musicAct, syncNetease, fetchAccount, togglePlaylist, clearCache, update, settings.bookmarkPinned, settings.bookmarkMode, broadcast, winAction])
 
   // 主界面链接 / window.open 一律程序内新标签，绝不跳外部浏览器
   useEffect(() => {
@@ -680,6 +721,7 @@ export default function App() {
       if (settings.bookmarkMode === 'auto' && !settings.bookmarkPinned && active?.url) hideBookmarksNow()
     },
     history: (action) => { if (inTauri) invoke('content_history', { action }).catch(() => {}) },
+    clearCacheReload: () => { clearCache(true) },
     winAction,
     closeNotif: () => setNotif(null),
     reportHeight: (kind, height) => {
@@ -885,6 +927,10 @@ ${t.url}`} onClick={() => openSmart(t.url, t.title)}
                 refreshAccount={fetchAccount}
                 browserSync={browserSync}
                 refreshBrowserSync={fetchBrowserSync}
+                cacheBytes={cacheBytes}
+                fmtBytes={fmtBytes}
+                clearCache={() => clearCache(false)}
+                refreshCacheInfo={refreshCacheInfo}
                 openUrl={(url, title) => openUnique(url, title)}
                 previewNotif={() => {
                   setSettingsOpen(false)
@@ -913,6 +959,16 @@ ${t.url}`} onClick={() => openSmart(t.url, t.title)}
             )}
           </div>
 
+          {cacheBanner && (
+            <div className="anim-fade absolute top-4 left-1/2 z-40 flex max-w-[640px] -translate-x-1/2 items-center gap-3 rounded-xl px-5 py-3 text-sm shadow-xl"
+              style={{ background: 'var(--text)', color: 'var(--panel-solid)' }}>
+              <span>网页缓存已达 {cacheBytes !== null ? fmtBytes(cacheBytes) : ''}，超过 1 GB，清理可避免卡顿崩溃。只清缓存，不清登录状态。</span>
+              <button className="shrink-0 rounded-lg px-3 py-1.5 font-semibold"
+                style={{ background: 'var(--panel-solid)', color: 'var(--text)' }}
+                onClick={() => { setCacheBanner(false); setSettingsPage('隐私'); setSettingsOpen(true) }}>去清理</button>
+              <button className="shrink-0" onClick={() => setCacheBanner(false)}>知道了</button>
+            </div>
+          )}
           {navError && (
             <div className="anim-fade absolute bottom-4 left-1/2 z-40 max-w-[640px] -translate-x-1/2 rounded-xl px-5 py-3 text-sm shadow-xl"
               style={{ background: 'var(--text)', color: 'var(--panel-solid)' }}>
@@ -998,10 +1054,15 @@ function SettingsPage(props: {
   refreshAccount: () => void
   browserSync: BrowserSyncState
   refreshBrowserSync: () => void
+  cacheBytes: number | null
+  fmtBytes: (n: number) => string
+  clearCache: () => void
+  refreshCacheInfo: () => void
   openUrl: (url: string, title: string) => void
   previewNotif: () => void
 }) {
   const { settings: s, update, page, setPage } = props
+  const [confirmClear, setConfirmClear] = useState(false)
   const pages = ['通用', '账号与同步', '展示', '外观', '通知', '隐私', '快捷键', '关于']
   return (
     <div data-theme={s.theme} className="scroll-thin h-full overflow-y-auto px-10 py-8" style={{ background: 'var(--panel-solid)', color: 'var(--text)' }}>
@@ -1178,6 +1239,39 @@ function SettingsPage(props: {
           <Card title="数据都在本机" desc="书签直接读本机 Chrome / Edge 的文件；网站登录状态存在程序自己的数据目录；设置和标签页存在本机。程序不上传你的浏览数据。">
             <Row title="保存网站登录状态" desc="关掉后每次打开都要重新登录（重启程序后生效）"><Switch on={s.saveLoginState} onChange={(v) => update({ saveLoginState: v })} /></Row>
           </Card>
+          <Card title="缓存" desc="网页缓存太多会卡顿甚至崩溃。清理只删网页缓存和临时文件，不清登录状态、书签、歌单和设置。超过 1 GB 时启动会提示清理。刷新按钮长按或右键可清缓存并刷新当前页。">
+            <Row title="当前缓存大小" desc={props.cacheBytes !== null && props.cacheBytes > 1024 ** 3 ? '已超过 1 GB，建议清理' : '网页图片、脚本等缓存文件'}>
+              <span className="mono text-sm font-semibold">{props.cacheBytes === null ? '读取中…' : props.fmtBytes(props.cacheBytes)}</span>
+            </Row>
+            <div className="flex gap-2 py-3">
+              <button onClick={() => setConfirmClear(true)}
+                className="flex h-9 items-center rounded-lg px-5 text-sm font-semibold"
+                style={{ background: 'var(--text)', color: 'var(--panel-solid)' }}>一键清理缓存</button>
+              <button onClick={props.refreshCacheInfo}
+                className="flex h-9 items-center rounded-lg border px-4 text-sm font-semibold"
+                style={{ borderColor: 'var(--border-strong)', color: 'var(--text)' }}>重新统计</button>
+            </div>
+          </Card>
+          {confirmClear && (
+            <div className="fixed inset-0 z-50 flex items-center justify-center" style={{ background: 'rgba(0,0,0,.35)' }}
+              onClick={() => setConfirmClear(false)}>
+              <div className="panel-solid anim-pop w-[420px] max-w-[90vw] rounded-2xl p-6" onClick={(e) => e.stopPropagation()}>
+                <h3 className="text-[17px] font-semibold">清理缓存？</h3>
+                <p className="mt-2 text-sm leading-relaxed" style={{ color: 'var(--muted)' }}>
+                  将清理网页缓存和临时文件（当前 {props.cacheBytes === null ? '—' : props.fmtBytes(props.cacheBytes)}）。
+                  不清登录状态、书签、歌单和设置，清理后网站首次打开会稍慢一点。
+                </p>
+                <div className="mt-5 flex justify-end gap-2">
+                  <button onClick={() => setConfirmClear(false)}
+                    className="flex h-9 items-center rounded-lg border px-5 text-sm font-semibold"
+                    style={{ borderColor: 'var(--border-strong)', color: 'var(--text)' }}>取消</button>
+                  <button onClick={() => { setConfirmClear(false); props.clearCache() }}
+                    className="flex h-9 items-center rounded-lg px-5 text-sm font-semibold"
+                    style={{ background: 'var(--text)', color: 'var(--panel-solid)' }}>清理</button>
+                </div>
+              </div>
+            </div>
+          )}
         </>}
 
         {page === '快捷键' && <>

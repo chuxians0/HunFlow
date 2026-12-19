@@ -24,6 +24,7 @@ export type ChromeCallbacks = {
   keepBookmarks: () => void
   hideBookmarks: () => void
   history: (action: 'back' | 'forward' | 'reload') => void
+  clearCacheReload: () => void
   winAction: (action: 'min' | 'max' | 'close') => void
   closeNotif: () => void
   reportHeight: (kind: string, height: number, wide?: boolean) => void
@@ -134,7 +135,13 @@ export function SearchChrome(props: { state: ChromeState; cb: ChromeCallbacks })
             <Icon d="m9.5 5.5 6.5 6.5-6.5 6.5" />
           </button>
           <span className="mx-[1px] h-5 w-px shrink-0" style={{ background: 'var(--border)' }} />
-          <button title="刷新" className="btn" style={{ width: 36 }}
+          <button title="刷新（长按或右键：清缓存并刷新）" className="btn" style={{ width: 36 }}
+            onContextMenu={(e) => { e.preventDefault(); cb.clearCacheReload() }}
+            onMouseDown={() => {
+              const t = setTimeout(() => cb.clearCacheReload(), 650)
+              const clear = () => { clearTimeout(t); window.removeEventListener('mouseup', clear) }
+              window.addEventListener('mouseup', clear)
+            }}
             onClick={() => cb.history('reload')}>
             <Icon d="M20 12a8 8 0 1 1-2.34-5.66M20 3v4h-4" />
           </button>
@@ -536,6 +543,7 @@ function ChromeLayer({ kind }: { kind: string }) {
     keepBookmarks: () => emitTo('main', 'chrome-bookmark-keep', {}),
     hideBookmarks: () => emitTo('main', 'chrome-bookmark-hide', {}),
     history: (action) => emitTo('main', 'chrome-history', { action }),
+    clearCacheReload: () => emitTo('main', 'chrome-clear-cache-reload', {}),
     winAction: (action) => emitTo('main', 'chrome-win', { action }),
     closeNotif: () => emitTo('main', 'chrome-notif-close', {}),
     reportHeight: (k, height, wide) => emitTo('main', 'chrome-size', { kind: k, height, wide: !!wide }),

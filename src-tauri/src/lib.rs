@@ -1164,6 +1164,138 @@ async fn account_profiles(app: AppHandle) -> AccountProfiles {
     }
 }
 
+// ---------- 缓存清理 ----------
+// 只清网页缓存/临时文件：WebView2 数据目录里的 Cache、Code Cache、
+// GPUCache、Service Worker CacheStorage 等缓存目录。
+// 不清：Cookies（登录状态）、Local Storage、IndexedDB（歌单/设置在
+// 主界面 localStorage，不在此目录）、书签（读浏览器文件）。
+// 占用中的文件跳过并如实报告，不强删。
+
+const CACHE_DIR_NAMES: [&str; 9] = [
+    "Cache",
+    "Code Cache",
+    "GPUCache",
+    "DawnCache",
+    "DawnGraphiteCache",
+    "ShaderCache",
+    "CacheStorage",
+    "blob_storage",
+    "Session Storage",
+];
+
+fn dir_size(path: &PathBuf) -> u64 {
+    let mut total = 0u64;
+    if let Ok(entries) = std::fs::read_dir(path) {
+        for e in entries.flatten() {
+            if let Ok(meta) = e.metadata() {
+                if meta.is_dir() {
+                    total += dir_size(&e.path());
+                } else {
+                    total += meta.len();
+                }
+            }
+        }
+    }
+    total
+}
+
+fn collect_cache_dirs(root: &PathBuf, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 4 {
+        return;
+    }
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let name = e.file_name().to_string_lossy().to_string();
+            if CACHE_DIR_NAMES.contains(&name.as_str()) {
+                out.push(p);
+            } else {
+                collect_cache_dirs(&p, depth + 1, out);
+            }
+        }
+    }
+}
+
+fn webview_data_dir(app: &AppHandle) -> PathBuf {
+    app.path()
+        .app_data_dir()
+        .map(|d| d.join("webview-data"))
+        .unwrap_or_else(|_| PathBuf::from("webview-data"))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CacheInfo {
+    cache_bytes: u64,
+    threshold_bytes: u64,
+    over_threshold: bool,
+}
+
+#[tauri::command]
+async fn cache_info(app: AppHandle) -> CacheInfo {
+    let mut dirs = vec![];
+    collect_cache_dirs(&webview_data_dir(&app), 0, &mut dirs);
+    let cache_bytes: u64 = dirs.iter().map(|d| dir_size(d)).sum();
+    let threshold_bytes: u64 = 1024 * 1024 * 1024; // 1GB
+    CacheInfo {
+        cache_bytes,
+        threshold_bytes,
+        over_threshold: cache_bytes > threshold_bytes,
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ClearCacheResult {
+    freed_bytes: u64,
+    remaining_bytes: u64,
+    skipped: usize,
+}
+
+#[tauri::command]
+async fn clear_cache(app: AppHandle) -> ClearCacheResult {
+    let mut dirs = vec![];
+    collect_cache_dirs(&webview_data_dir(&app), 0, &mut dirs);
+    let before: u64 = dirs.iter().map(|d| dir_size(d)).sum();
+    let mut skipped = 0usize;
+    for dir in &dirs {
+        // 逐个删缓存目录内容；占用中的文件跳过计数，不强删
+        fn clear_dir(path: &PathBuf, skipped: &mut usize) {
+            if let Ok(entries) = std::fs::read_dir(path) {
+                for e in entries.flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
+                        clear_dir(&p, skipped);
+                        if std::fs::remove_dir(&p).is_err() {
+                            *skipped += 1;
+                        }
+                    } else if std::fs::remove_file(&p).is_err() {
+                        *skipped += 1;
+                    }
+                }
+            }
+        }
+        clear_dir(dir, &mut skipped);
+    }
+    // 临时文件：历史记录读取的副本残留
+    if let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) {
+        for e in entries.flatten() {
+            if e.file_name().to_string_lossy().starts_with("hunflow-history-") {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    let remaining: u64 = dirs.iter().map(|d| dir_size(d)).sum();
+    ClearCacheResult {
+        freed_bytes: before.saturating_sub(remaining),
+        remaining_bytes: remaining,
+        skipped,
+    }
+}
+
 pub fn run() {
     tauri::Builder::default()
         .manage(AppState::default())
@@ -1176,7 +1308,9 @@ pub fn run() {
             netease_sync,
             netease_song,
             account_profiles,
-            read_browser_sync
+            read_browser_sync,
+            cache_info,
+            clear_cache
         ])
         .setup(|app| {
             let handle = app.handle().clone();
