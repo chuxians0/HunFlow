@@ -431,20 +431,6 @@ export function CornerChrome(props: { state: ChromeState; cb: ChromeCallbacks })
         cb.winAction('max')
       }}>
       <div className="flex h-[42px] items-center justify-end gap-2 px-1">
-        {s.winBtnPos === 'right' && (
-          <div className="flex shrink-0 items-center gap-2">
-            {s.winBtnStyle === 'mac'
-              ? ([['#ff5f57', '✕', 'close'], ['#febc2e', '−', 'min'], ['#28c840', '＋', 'max']] as const).map(([c, g, a]) => (
-                <button key={a} onClick={() => cb.winAction(a)}
-                  className="win-btn-mac flex size-[13px] items-center justify-center rounded-full text-[9px] text-black/60"
-                  style={{ background: c }}><span className="glyph">{g}</span></button>
-              ))
-              : ([['─', 'min'], ['▢', 'max'], ['✕', 'close']] as const).map(([g, a]) => (
-                <button key={a} onClick={() => cb.winAction(a)}
-                  className={`btn ${a === 'close' ? 'danger' : ''}`} style={{ width: 44 }}>{g}</button>
-              ))}
-          </div>
-        )}
         <button
           title={s.bookmarkPinned ? '书签行已固定，点击取消固定' : '固定书签行（标签）'}
           onClick={cb.togglePin}
@@ -482,7 +468,7 @@ export function CornerChrome(props: { state: ChromeState; cb: ChromeCallbacks })
             </span>
           </span>
           {s.showAccountName && (
-            <b className="max-w-[110px] truncate text-[13px] font-medium"
+            <b className="max-w-[80px] truncate text-[13px] font-medium"
               style={{ color: acct ? 'var(--text)' : 'var(--muted)' }}>
               {acct ? acct.name : state.account.fetching ? '检测中…' : '未登录'}
             </b>
@@ -490,6 +476,20 @@ export function CornerChrome(props: { state: ChromeState; cb: ChromeCallbacks })
         </button>
           )
         })()}
+        {s.winBtnPos === 'right' && (
+          <div className="flex shrink-0 items-center gap-2 pl-1">
+            {s.winBtnStyle === 'mac'
+              ? ([['#ff5f57', '✕', 'close'], ['#febc2e', '−', 'min'], ['#28c840', '＋', 'max']] as const).map(([c, g, a]) => (
+                <button key={a} onClick={() => cb.winAction(a)}
+                  className="win-btn-mac flex size-[13px] items-center justify-center rounded-full text-[9px] text-black/60"
+                  style={{ background: c }}><span className="glyph">{g}</span></button>
+              ))
+              : ([['─', 'min'], ['▢', 'max'], ['✕', 'close']] as const).map(([g, a]) => (
+                <button key={a} onClick={() => cb.winAction(a)}
+                  className={`btn ${a === 'close' ? 'danger' : ''}`} style={{ width: 44 }}>{g}</button>
+              ))}
+          </div>
+        )}
       </div>
 
       {notif && s.notifPos !== 'off' && (
