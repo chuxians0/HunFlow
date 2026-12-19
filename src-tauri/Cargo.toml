@@ -1,6 +1,6 @@
 [package]
 name = "hunflow"
-version = "0.2.0"
+version = "0.2.1"
 description = "混流 HunFlow- 极简标签页软件"
 authors = ["chuxians0"]
 edition = "2021"
@@ -16,9 +16,10 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = ["unstable"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "socks"] }
 # 读本机 Chrome/Edge 的 History SQLite（复制副本后只读打开，避免锁）
 rusqlite = { version = "0.32", features = ["bundled"] }
+tokio = { version = "1", features = ["time"] }
 
 [profile.release]
 panic = "abort"
