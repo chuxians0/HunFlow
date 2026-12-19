@@ -200,7 +200,7 @@ fn make_content_builder(
     handle: &AppHandle,
     label: &str,
     initial: WebviewUrl,
-) -> WebviewBuilder {
+) -> WebviewBuilder<tauri::Wry> {
     let data_dir = handle
         .path()
         .app_data_dir()
