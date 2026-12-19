@@ -33,8 +33,12 @@ const blankTab = (): Tab => ({ id: uid(), title: '新标签页', url: '', pinned
 export default function App() {
   const [settings, setSettings] = useState<Settings>(() => {
     const s = loadSettings()
-    if (new URLSearchParams(location.search).has('seed-sync')) {
+    const q = new URLSearchParams(location.search)
+    if (q.has('seed-sync')) {
       return { ...s, syncTabs: true, syncHistory: true, msSyncTabs: true, msSyncHistory: true }
+    }
+    if (q.has('seed-win-right')) {
+      return { ...s, winBtnPos: 'right' as const, winBtnStyle: q.get('seed-win-right') === 'windows' ? 'windows' as const : 'mac' as const }
     }
     return s
   })
@@ -540,7 +544,12 @@ export default function App() {
   const lastLayout = useRef('')
   useEffect(() => {
     if (!inTauri) return
-    const searchW = Math.min(888, Math.max(480, rootSize.w - 460))
+    // 右上角图层宽度随窗口按钮位置/样式变：右侧时按钮+固定+账号
+    // 总宽超过旧 300px，按钮会被挤出图层裁掉（真机右侧不显示根因）
+    const cornerW = settings.winBtnPos === 'right'
+      ? (settings.winBtnStyle === 'windows' ? 470 : 380)
+      : 300
+    const searchW = Math.min(888, Math.max(420, rootSize.w - cornerW - 180))
     const rects: Record<string, { x: number; y: number; width: number; height: number; visible: boolean }> = {
       content: {
         // 网页子 WebView 是矩形无法圆角裁切：四边内缩 1px 露出主面板
@@ -557,8 +566,8 @@ export default function App() {
         width: stage.w, height: heights.bookmark, visible: bookmarkVisible,
       },
       corner: {
-        x: rootSize.w - 308, y: 0,
-        width: 300, height: heights.corner, visible: true,
+        x: rootSize.w - cornerW - 8, y: 0,
+        width: cornerW, height: heights.corner, visible: true,
       },
       // 音乐状态栏高度恒定 40，永不缩放
       music: {
@@ -585,7 +594,7 @@ export default function App() {
         }
       })
     }
-  }, [stage, heights, rootSize, settingsOpen, active?.url, bookmarkVisible, settings.musicEnabled, playlistOpen])
+  }, [stage, heights, rootSize, settingsOpen, active?.url, bookmarkVisible, settings.musicEnabled, playlistOpen, settings.winBtnPos, settings.winBtnStyle])
 
   // 舞台尺寸跟踪
   useEffect(() => {
@@ -833,7 +842,7 @@ export default function App() {
           </div>
         )}
         {!inTauri && (
-          <div className="absolute top-0 right-2 z-20 w-[300px]" style={{ height: heights.corner }}>
+          <div className="absolute top-0 right-2 z-20" style={{ height: heights.corner, width: settings.winBtnPos === 'right' ? (settings.winBtnStyle === 'windows' ? 470 : 380) : 300 }}>
             <CornerChrome state={chromeState} cb={cb} />
           </div>
         )}
