@@ -93,8 +93,7 @@ fn reload_chrome_layers(app: AppHandle, kinds: Option<Vec<String>>) -> Result<()
 fn bring_chrome_layers_to_front(app: &AppHandle) {
     #[cfg(windows)]
     {
-        use windows::core::BOOL;
-        use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+        use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
         use windows::Win32::UI::WindowsAndMessaging::{
             EnumChildWindows, GetWindowRect, SetWindowPos, HWND_TOP,
             SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
@@ -114,7 +113,7 @@ fn bring_chrome_layers_to_front(app: &AppHandle) {
         }
         unsafe {
             let _ = EnumChildWindows(
-                Some(main_hwnd), Some(collect),
+                main_hwnd, Some(collect),
                 LPARAM(&mut children as *mut Vec<HWND> as isize));
             let mut layers: Vec<(i32, HWND)> = children.into_iter()
                 .filter_map(|hwnd| {
