@@ -457,11 +457,54 @@ export default function App() {
   // 音乐默认不开启，网易云同步延后后台跑，面板打开先显示上次歌单
   useEffect(() => { const t = setTimeout(() => syncNetease(), 9000); return () => clearTimeout(t) }, [syncNetease])
 
+  // 本机汽水音乐桌面端：读 LunaCache 缓存歌曲 + SMTC 正在播放。
+  // 方法参考岛仔 Daozai（MIT）：汽水无公开歌单接口，靠桌面端缓存与
+  // 系统媒体会话。缓存是播过的歌，不是账号歌单/喜欢，如实标注。
+  const syncSoda = useCallback(async () => {
+    if (!inTauri) return
+    setMusic((m) => ({ ...m, sodaSyncing: true }))
+    try {
+      const r = await invokeTimeout<{ songs: Song[]; note: string }>('soda_cache_songs', {}, 15000)
+      setMusic((m) => ({ ...m, sodaSyncing: false, sodaSongs: r.songs, sodaNote: r.note }))
+    } catch (e) {
+      setMusic((m) => ({ ...m, sodaSyncing: false, sodaNote: `读取本机汽水缓存失败：${e}` }))
+    }
+  }, [])
+  const pollSodaNow = useCallback(async () => {
+    if (!inTauri) return
+    try {
+      const now = await invokeTimeout<MusicState['sodaNow']>('soda_now_playing', {}, 8000)
+      setMusic((m) => (JSON.stringify(m.sodaNow) === JSON.stringify(now) ? m : { ...m, sodaNow: now }))
+    } catch { /* 轮询失败静默，下轮重试 */ }
+  }, [])
+  // 切到汽水页才轮询正在播放（2 秒一次），不抢启动与标签切换
+  useEffect(() => {
+    if (music.source !== 'qishui') return
+    void pollSodaNow()
+    const t = setInterval(pollSodaNow, 2000)
+    return () => clearInterval(t)
+  }, [music.source, pollSodaNow])
+
   const musicAct = useCallback(async (a: MusicAction) => {
     const m = musicRef.current
     const songs = allSongs(m)
     const playSong = async (song: Song | undefined) => {
       if (!song) return
+      if (song.sodaCache) {
+        // 缓存歌没有音频流，播放靠汽水客户端；正在播这首就切播放/暂停
+        const now = musicRef.current.sodaNow
+        if (now && now.title === song.title) {
+          await invoke('soda_control', { action: 'toggle' }).catch((e) =>
+            setMusic((prev) => ({ ...prev, notice: String(e) })))
+          void pollSodaNow()
+        } else {
+          setMusic((prev) => ({
+            ...prev, started: true, currentId: song.id, playing: false,
+            notice: '这是本机汽水缓存里的歌，要在汽水音乐电脑版里点播，混流会同步歌名和歌词。',
+          }))
+        }
+        return
+      }
       setMusic((prev) => ({ ...prev, started: true, playing: false, currentId: song.id, notice: null }))
       try {
         await ensureAudio(song)
@@ -518,6 +561,17 @@ export default function App() {
       case 'source':
         setMusic((prev) => ({ ...prev, source: a.source }))
         if (a.source === 'netease') void syncNetease() // 先开界面，后台同步带「同步中」提示
+        else void syncSoda()
+        break
+      case 'sodaSync': await syncSoda(); void pollSodaNow(); break
+      case 'sodaControl':
+        await invoke('soda_control', { action: a.action }).catch((e) =>
+          setMusic((prev) => ({ ...prev, notice: String(e) })))
+        void pollSodaNow()
+        break
+      case 'sodaLaunch':
+        await invoke('soda_launch').catch((e) =>
+          setMusic((prev) => ({ ...prev, sodaNote: String(e) })))
         break
       case 'autoplay': setMusic((prev) => ({ ...prev, autoplay: a.value })); break
       case 'import':
@@ -542,7 +596,7 @@ export default function App() {
         await syncNetease(a.playlistId)
         break
     }
-  }, [ensureAudio, syncNetease])
+  }, [ensureAudio, syncNetease, syncSoda, pollSodaNow])
 
   const closeTab = (id: string) => {
     // 点 × 立即关闭；关的是当前标签则切到相邻标签（优先右边，没有选左边）
@@ -1489,7 +1543,7 @@ function SettingsPage(props: {
 
         {page === '关于' && <>
           <Card title="混流 HunFlow" desc="JetBrains 岛屿风格的极简标签页软件：主面板访问资料，左侧标签，书签单行切换，音乐默认不开启。">
-            <Row title="版本"><span className="mono text-sm">v0.1.9</span></Row>
+            <Row title="版本"><span className="mono text-sm">v0.2.0</span></Row>
             <Row title="名字" desc="混流 HunFlow，以混屿的「混」起名"><span /></Row>
             <Row title="归属"><span className="text-sm">© 2026 混屿工作室 · chuxians</span></Row>
             <Row title="说明" desc="个人开源项目，完全免费。收费卖本工具的一律是骗子，请只从官方仓库下载。"><span /></Row>
