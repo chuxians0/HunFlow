@@ -1438,9 +1438,13 @@ struct AccountProfiles {
 }
 
 fn cookie_header_for(app: &AppHandle, urls: &[&str]) -> String {
+    // v0.2.3：旧版只读任意一个池视图（HashMap 顺序不定）。池视图共用
+    // 数据目录，但单个视图 cookies_for_url 可能返回空（视图刚创建/
+    // 尚未导航），真机已登录却检测不到。合并全部内容视图的 cookie，
+    // 按名字去重；只记录名字不记录值。
     let mut seen = std::collections::HashSet::new();
     let mut parts = vec![];
-    for wv in content_webviews(app).into_iter().take(1) {
+    for wv in content_webviews(app) {
         for u in urls {
             let Ok(url) = u.parse::<tauri::Url>() else { continue };
             if let Ok(cookies) = wv.cookies_for_url(url) {
@@ -1523,11 +1527,20 @@ async fn google_profile_once(app: &AppHandle) -> AccountProfile {
             "https://www.google.com/",
         ],
     );
-    if !cookie.contains("SID=") && !cookie.contains("__Secure-1PSID=") && !cookie.contains("SAPISID=") {
+    let has_login_cookie = cookie.contains("SID=")
+        || cookie.contains("__Secure-1PSID=")
+        || cookie.contains("SAPISID=");
+    log_line(app, &format!(
+        "账号检测 Google：cookie {} 项，登录 cookie {}，代理 {}",
+        if cookie.is_empty() { 0 } else { cookie.matches(';').count() + 1 },
+        if has_login_cookie { "有" } else { "无" },
+        system_proxy().map(|(u, _)| u).unwrap_or_else(|| "无（直连）".into()),
+    ));
+    if !has_login_cookie {
         p.error = Some("还没检测到 Google 登录".into());
         return p;
     }
-    let client = match http_client(8) {
+    let client = match http_client(6) {
         Ok(c) => c,
         Err(e) => {
             p.error = Some(e);
@@ -1546,7 +1559,10 @@ async fn google_profile_once(app: &AppHandle) -> AccountProfile {
             .send()
             .await
         {
+            let status = resp.status().as_u16();
             if let Ok(text) = resp.text().await {
+                log_line(app, &format!(
+                    "账号检测 Google ListAccounts：HTTP {status}，响应 {} 字节", text.len()));
                 let body = text.trim_start_matches(")]}'").trim();
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
                     // 形如 [["gaia.l.a.r",[["gaia.l.a",1,"名字","邮箱","头像URL",...]]]]
@@ -1559,6 +1575,7 @@ async fn google_profile_once(app: &AppHandle) -> AccountProfile {
                         let email = acct.get(3).and_then(|x| x.as_str()).unwrap_or("");
                         let avatar = acct.get(4).and_then(|x| x.as_str());
                         if !email.is_empty() {
+                            log_line(app, "账号检测 Google：ListAccounts 解析成功");
                             p.logged_in = true;
                             p.name = name.to_string();
                             p.email = email.to_string();
@@ -1579,14 +1596,19 @@ async fn google_profile_once(app: &AppHandle) -> AccountProfile {
         .await
     {
         Ok(resp) => {
+            let status = resp.status().as_u16();
             let final_url = resp.url().to_string();
             let text = resp.text().await.unwrap_or_default();
+            log_line(app, &format!(
+                "账号检测 Google myaccount：HTTP {status}，最终地址 {}，响应 {} 字节",
+                final_url.split('?').next().unwrap_or(""), text.len()));
             if final_url.contains("accounts.google.com") || text.contains("ServiceLogin") {
                 p.error = Some("Google 登录已失效，请重新登录".into());
                 return p;
             }
             let clean = unescape_html_json(&text);
             if let Some(email) = find_email(&clean) {
+                log_line(app, "账号检测 Google：myaccount 解析成功");
                 p.logged_in = true;
                 p.email = email.clone();
                 p.name = json_str_value(&clean, "name")
@@ -1610,6 +1632,9 @@ async fn google_profile_once(app: &AppHandle) -> AccountProfile {
             p
         }
         Err(e) => {
+            log_line(app, &format!(
+                "账号检测 Google myaccount 请求失败：timeout={} connect={} status={:?}",
+                e.is_timeout(), e.is_connect(), e.status().map(|s| s.as_u16())));
             p.error = Some(friendly_net_error("Google 账号", &e));
             p
         }
@@ -1636,11 +1661,13 @@ async fn microsoft_profile_once(app: &AppHandle) -> AccountProfile {
     let has_auth = ["ESTSAUTH", "ESTSAUTHPERSISTENT", "MSPAuth", "RPSSecAuth"]
         .iter()
         .any(|k| cookie.contains(k));
+    log_line(app, &format!(
+        "账号检测 Microsoft：登录 cookie {}", if has_auth { "有" } else { "无" }));
     if !has_auth {
         p.error = Some("还没检测到 Microsoft 登录".into());
         return p;
     }
-    let client = match http_client(8) {
+    let client = match http_client(6) {
         Ok(c) => c,
         Err(e) => {
             p.error = Some(e);
