@@ -1,120 +1,169 @@
 import { useEffect, useRef, useState } from 'react'
 import { GlassCard } from '@/components/liquid-glass/glass-card'
-import type { Settings } from './shared'
+import { sweepFrom, sweepPage } from '@/components/liquid-glass/glass-sweep'
+import { inTauri, type Settings } from './shared'
 
-// 音乐组件直接内嵌在主窗口 DOM 里（v0.1.1 起取消独立悬浮窗），
-// 随主窗口移动 / 最小化 / 缩放天然跟随，不会被裁切或落在窗口外。
-// 汽水 / 网易云真实播放与实时歌词尚未接通，歌名歌词是标注「示例」的演示；
-// 登录按钮通过 openUrl 在主窗口程序内打开网页版，绝不跳外部浏览器。
+// 音乐组件跑在跟随主窗口的透明覆盖层窗口里（v0.1.2）：真正浮在网页之上，
+// 不推挤网页、不留白；位置由 Rust 按主窗口内框同步，移动/最小化/失焦跟随。
+// 材质用 OneMoreThink 液态玻璃源文件：GlassCard 折射 + 展开时 glass-sweep
+// 整页波浪扫过（官方 sweep 概念），不自写近似。
+// 汽水 / 网易云真实播放与实时歌词尚未接通，歌单/歌名/歌词是标注「示例」的
+// 演示；登录按钮通过 openUrl 在主窗口程序内新开标签打开网页版。
 
 type DemoSong = { title: string; artist: string; lyric: string; hue: number }
 const DEMO: DemoSong[] = [
   { title: '示例歌曲一', artist: '示例歌手', lyric: '歌词逐字唱到哪里，就亮到哪里', hue: 205 },
   { title: '示例歌曲二', artist: '示例歌手', lyric: '换一首歌，封面和歌名一起滑动切换', hue: 340 },
   { title: '示例歌曲三', artist: '示例歌手', lyric: '拖动这个组件，可以放到窗口任何地方', hue: 38 },
+  { title: '示例歌曲四', artist: '示例歌手', lyric: '红心收藏过的歌，会进我喜欢的歌单', hue: 150 },
+  { title: '示例歌曲五', artist: '示例歌手', lyric: '自动播放开着，播完接着下一首', hue: 265 },
 ]
 const LOGIN_URLS = {
   qishui: { label: '汽水音乐', url: 'https://music.douyin.com/' },
   netease: { label: '网易云', url: 'https://music.163.com/' },
 } as const
 type Source = keyof typeof LOGIN_URLS
-export type MusicRect = { x: number; y: number; w: number; h: number }
 
 const SIZES = {
   icon: { w: 88, h: 112 },
   hover: { w: 300, h: 112 },
-  capsule: { w: 480, h: 264 },
+  capsule: { w: 480, h: 348 },
+  playlist: { w: 480, h: 568 },
 } as const
 const MARGIN = 16
-const POS_KEY = 'hunflow-music-pos-v2'
+const POS_KEY = 'hunflow-music-pos-v3'
+const PREF_KEY = 'hunflow-music-prefs'
 
-function clampPos(x: number, y: number, w: number, h: number) {
-  return {
-    x: Math.min(Math.max(x, MARGIN), Math.max(MARGIN, window.innerWidth - w - MARGIN)),
-    y: Math.min(Math.max(y, MARGIN), Math.max(MARGIN, window.innerHeight - h - MARGIN)),
-  }
+type Prefs = { autoplay: boolean; liked: number[] }
+function loadPrefs(): Prefs {
+  try {
+    const p = JSON.parse(localStorage.getItem(PREF_KEY) || 'null')
+    if (p) return { autoplay: p.autoplay !== false, liked: Array.isArray(p.liked) ? p.liked : [] }
+  } catch { /* ignore */ }
+  return { autoplay: true, liked: [] }
 }
+// 位置以左下锚点存（x 距左、bottom 距底），展开/收起时底边不动、向上生长。
 function loadPos() {
   try {
     const p = JSON.parse(localStorage.getItem(POS_KEY) || 'null')
-    if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) return p as { x: number; y: number }
-  } catch { /* 坏坐标直接丢弃，用默认位置自愈 */ }
-  return { x: MARGIN, y: window.innerHeight - SIZES.icon.h - MARGIN }
+    if (p && Number.isFinite(p.x) && Number.isFinite(p.bottom)) return p as { x: number; bottom: number }
+  } catch { /* 坏坐标丢弃自愈 */ }
+  return { x: MARGIN, bottom: MARGIN }
 }
 
 export default function MusicWidget(props: {
   settings: Settings
+  mainSize: { w: number; h: number }
   openUrl: (url: string, title: string) => void
-  onRect: (r: MusicRect | null) => void
+  report: (x: number, y: number, w: number, h: number, visible: boolean) => void
 }) {
-  const { settings, openUrl, onRect } = props
+  const { settings, mainSize, openUrl, report } = props
   const [expanded, setExpanded] = useState(() => new URLSearchParams(location.search).has('music-expanded'))
+  const [showPlaylist, setShowPlaylist] = useState(false)
   const [hover, setHover] = useState(false)
   const [playing, setPlaying] = useState(true)
   const [idx, setIdx] = useState(0)
   const [progress, setProgress] = useState(0.32)
   const [source, setSource] = useState<Source>('qishui')
   const [pos, setPos] = useState(loadPos)
-  const dragRef = useRef<{ dx: number; dy: number; moved: boolean } | null>(null)
+  const [prefs, setPrefs] = useState<Prefs>(loadPrefs)
+  const dragRef = useRef<{ moved: boolean } | null>(null)
+  const rootRef = useRef<HTMLDivElement>(null)
   const song = DEMO[idx]
   const tint = 1 - settings.glassIntensity * 0.55
-  const size = expanded ? SIZES.capsule : hover ? SIZES.hover : SIZES.icon
-  // 展开/悬停时以左下角为锚点生长，位置始终钳制在主窗口内
-  const clamped = clampPos(pos.x, pos.y, size.w, size.h)
+  const size = expanded ? (showPlaylist ? SIZES.playlist : SIZES.capsule) : hover ? SIZES.hover : SIZES.icon
 
+  const clamp = (x: number, bottom: number, w: number, h: number) => ({
+    x: Math.min(Math.max(x, MARGIN), Math.max(MARGIN, mainSize.w - w - MARGIN)),
+    bottom: Math.min(Math.max(bottom, MARGIN), Math.max(MARGIN, mainSize.h - h - MARGIN)),
+  })
+  const clamped = clamp(pos.x, pos.bottom, size.w, size.h)
+  const top = mainSize.h - clamped.bottom - size.h
+
+  // 把覆盖层窗口的位置/尺寸报给 Rust（相对主窗口客户区）
   useEffect(() => {
-    if (!settings.musicEnabled) { onRect(null); return }
-    onRect({ x: clamped.x, y: clamped.y, w: size.w, h: size.h })
+    report(clamped.x, top, size.w, size.h, settings.musicEnabled)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [clamped.x, clamped.y, size.w, size.h, settings.musicEnabled])
+  }, [clamped.x, top, size.w, size.h, settings.musicEnabled])
 
+  useEffect(() => { localStorage.setItem(PREF_KEY, JSON.stringify(prefs)) }, [prefs])
+
+  // 主界面点其他地方 / Esc / 打开设置时，主窗口发来收起信号，不写死展开状态
   useEffect(() => {
-    const onResize = () => setPos((p) => clampPos(p.x, p.y, size.w, size.h))
-    window.addEventListener('resize', onResize)
-    return () => window.removeEventListener('resize', onResize)
-  }, [size.w, size.h])
+    if (!inTauri) return
+    let un: (() => void) | undefined
+    ;(async () => {
+      const { listen } = await import('@tauri-apps/api/event')
+      un = await listen('music-collapse', () => { setExpanded(false); setShowPlaylist(false) })
+    })()
+    return () => un?.()
+  }, [])
+
+  const next = (auto = false) => {
+    setIdx((i) => (i + 1) % DEMO.length)
+    setProgress(0)
+    if (auto) setPlaying(true)
+  }
+  const prev = () => { setIdx((i) => (i + DEMO.length - 1) % DEMO.length); setProgress(0) }
 
   useEffect(() => {
     if (!playing) return
-    const t = setInterval(() => setProgress((p) => (p >= 1 ? 0 : p + 0.004)), 120)
+    const t = setInterval(() => setProgress((p) => Math.min(1, p + 0.004)), 120)
     return () => clearInterval(t)
   }, [playing])
 
+  // 自动播放（汽水式续播）：播完自动下一首；关掉则停在结尾
+  useEffect(() => {
+    if (progress < 1) return
+    if (prefs.autoplay) next(true)
+    else setPlaying(false)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [progress >= 1])
+
   if (!settings.musicEnabled) return null
 
-  // 拖动用 window 级监听，不做 setPointerCapture：
-  // capture 会把后续 click 的目标劫持到容器，图标/胶囊的 onClick 永远不触发
-  //（v0.1.1 点击审计实测抓到的问题）。
+  const expand = () => {
+    const el = rootRef.current
+    if (el && !settings.reduceMotion) {
+      // OneMoreThink sweep：波浪扫过、胶囊在波后展开；无 WebGL 时返回 false 直接展开
+      const played = sweepPage({
+        ...sweepFrom(el, 'bottom'),
+        work: Promise.resolve(),
+        change: () => setExpanded(true),
+      })
+      if (played) return
+    }
+    setExpanded(true)
+  }
+
   const onPointerDown = (e: React.PointerEvent) => {
     const startX = e.clientX
     const startY = e.clientY
-    const origX = clamped.x
-    const origY = clamped.y
-    dragRef.current = { dx: startX - origX, dy: startY - origY, moved: false }
+    const orig = { ...clamped }
+    dragRef.current = { moved: false }
     const move = (ev: PointerEvent) => {
       const d = dragRef.current
       if (!d) return
-      const nx = ev.clientX - d.dx
-      const ny = ev.clientY - d.dy
-      if (Math.hypot(nx - origX, ny - origY) > 4) d.moved = true
-      if (d.moved) setPos(clampPos(nx, ny, size.w, size.h))
+      const dx = ev.screenX - (e.screenX)
+      const dy = ev.screenY - (e.screenY)
+      if (Math.hypot(ev.clientX - startX + dx * 0, dy) > 4 || Math.hypot(dx, dy) > 4) d.moved = true
+      if (d.moved) setPos(clamp(orig.x + dx, orig.bottom - dy, size.w, size.h))
     }
     const up = () => {
       window.removeEventListener('pointermove', move)
       window.removeEventListener('pointerup', up)
       const d = dragRef.current
-      // click 事件在 pointerup 之后触发，延迟清 moved 标记让 click 能判断
       setTimeout(() => { dragRef.current = null }, 0)
       if (!d?.moved) return
       setPos((cur) => {
-        let { x, y } = clampPos(cur.x, cur.y, size.w, size.h)
+        let { x, bottom } = clamp(cur.x, cur.bottom, size.w, size.h)
         if (x < MARGIN + 32) x = MARGIN
-        if (window.innerWidth - (x + size.w) < MARGIN + 32) x = window.innerWidth - size.w - MARGIN
-        if (y < MARGIN + 32) y = MARGIN
-        if (window.innerHeight - (y + size.h) < MARGIN + 32) y = window.innerHeight - size.h - MARGIN
-        const next = clampPos(x, y, size.w, size.h)
-        localStorage.setItem(POS_KEY, JSON.stringify(next))
-        return next
+        if (mainSize.w - (x + size.w) < MARGIN + 32) x = mainSize.w - size.w - MARGIN
+        if (bottom < MARGIN + 32) bottom = MARGIN
+        if (mainSize.h - (bottom + size.h) < MARGIN + 32) bottom = mainSize.h - size.h - MARGIN
+        const snapped = clamp(x, bottom, size.w, size.h)
+        localStorage.setItem(POS_KEY, JSON.stringify(snapped))
+        return snapped
       })
     }
     window.addEventListener('pointermove', move)
@@ -124,12 +173,12 @@ export default function MusicWidget(props: {
     if (!dragRef.current?.moved) fn()
   }
 
-  const cover = (s: number, radius: string) => (
+  const cover = (s: number, radius: string, hue = song.hue) => (
     <div
       className="flex shrink-0 items-center justify-center text-white shadow-lg"
       style={{
         width: s, height: s, borderRadius: radius, fontSize: s * 0.42,
-        background: `conic-gradient(from 210deg, hsl(${song.hue} 85% 45%), #111 55%, hsl(${song.hue} 85% 45%))`,
+        background: `conic-gradient(from 210deg, hsl(${hue} 85% 45%), #111 55%, hsl(${hue} 85% 45%))`,
         filter: playing ? 'none' : 'grayscale(.8)',
         transition: 'filter .3s',
       }}
@@ -137,8 +186,9 @@ export default function MusicWidget(props: {
       ♪
     </div>
   )
-  const ctlBtn = (glyph: string, onClick: () => void, big = false) => (
+  const ctlBtn = (glyph: string, onClick: () => void, big = false, title?: string) => (
     <button
+      title={title}
       onClick={(e) => { e.stopPropagation(); onClick() }}
       onPointerDown={(e) => e.stopPropagation()}
       className={`flex items-center justify-center rounded-full transition-transform hover:scale-110 active:scale-95 ${big ? 'bg-neutral-900 text-white shadow-lg' : 'bg-white/60 text-neutral-900 shadow'}`}
@@ -147,15 +197,18 @@ export default function MusicWidget(props: {
       {glyph}
     </button>
   )
-  const prev = () => { setIdx((idx + DEMO.length - 1) % DEMO.length); setProgress(0) }
-  const next = () => { setIdx((idx + 1) % DEMO.length); setProgress(0) }
+  const liked = prefs.liked.includes(idx)
+  const toggleLike = () => setPrefs((p) => ({
+    ...p,
+    liked: liked ? p.liked.filter((i) => i !== idx) : [...p.liked, idx],
+  }))
   const chars = [...song.lyric]
   const lit = Math.floor(chars.length * progress)
 
   return (
     <div
-      className="absolute z-30 touch-none select-none"
-      style={{ left: clamped.x, top: clamped.y, width: size.w, height: size.h }}
+      ref={rootRef}
+      className="absolute inset-0 touch-none select-none"
       onPointerDown={onPointerDown}
       onMouseEnter={() => setHover(true)}
       onMouseLeave={() => setHover(false)}
@@ -169,7 +222,7 @@ export default function MusicWidget(props: {
             {song.title} · {song.artist}（示例）
           </div>
           <div className="flex items-center gap-2">
-            <div onClick={clickIfNotDragged(() => setExpanded(true))} title="点击展开歌词，按住可拖动">
+            <div onClick={clickIfNotDragged(expand)} title="点击展开歌词，按住可拖动">
               <GlassCard live tint={tint} blur={2} className="flex size-[72px] cursor-pointer items-center justify-center !rounded-full p-0">
                 {cover(52, '50%')}
               </GlassCard>
@@ -179,16 +232,16 @@ export default function MusicWidget(props: {
               style={{ width: hover ? 196 : 0, opacity: hover ? 1 : 0 }}
             >
               <GlassCard live tint={tint} blur={2} className="flex items-center justify-center gap-2 !rounded-full px-3 py-2">
-                {ctlBtn('⏮', prev)}
-                {ctlBtn(playing ? '⏸' : '▶', () => setPlaying(!playing), true)}
-                {ctlBtn('⏭', next)}
+                {ctlBtn('⏮', prev, false, '上一首')}
+                {ctlBtn(playing ? '⏸' : '▶', () => setPlaying(!playing), true, playing ? '暂停' : '播放')}
+                {ctlBtn('⏭', () => next(), false, '下一首')}
               </GlassCard>
             </div>
           </div>
         </div>
       ) : (
-        <GlassCard live tint={tint} blur={2} className="anim-pop h-full w-full !rounded-[30px] px-6 py-5">
-          <div className="flex items-center gap-3" onClick={clickIfNotDragged(() => setExpanded(false))} title="点击缩回图标，按住可拖动">
+        <GlassCard live tint={tint} blur={2} className="anim-pop flex h-full w-full flex-col !rounded-[30px] px-6 py-5">
+          <div className="flex items-center gap-3" onClick={clickIfNotDragged(() => { setExpanded(false); setShowPlaylist(false) })} title="点击缩回图标，按住可拖动">
             {cover(46, '14px')}
             <div className="min-w-0">
               <div className="truncate text-[15px] font-semibold">
@@ -214,19 +267,53 @@ export default function MusicWidget(props: {
             ))}
           </div>
           <div className="mt-4 flex items-center justify-center gap-3">
-            {ctlBtn('⏮', prev)}
-            {ctlBtn(playing ? '⏸' : '▶', () => setPlaying(!playing), true)}
-            {ctlBtn('⏭', next)}
+            {ctlBtn(liked ? '♥' : '♡', toggleLike, false, liked ? '取消红心收藏' : '红心收藏')}
+            {ctlBtn('⏮', prev, false, '上一首')}
+            {ctlBtn(playing ? '⏸' : '▶', () => setPlaying(!playing), true, playing ? '暂停' : '播放')}
+            {ctlBtn('⏭', () => next(), false, '下一首')}
+            {ctlBtn('☰', () => setShowPlaylist((v) => !v), false, '歌单')}
           </div>
-          <div className="mt-4 h-1 overflow-hidden rounded bg-neutral-900/15">
+          <div className="mt-3 flex items-center justify-center gap-2 text-xs text-neutral-600"
+            onClick={(e) => e.stopPropagation()} onPointerDown={(e) => e.stopPropagation()}>
+            <span>自动播放</span>
+            <button
+              title="播完自动下一首（汽水式续播）"
+              onClick={() => setPrefs((p) => ({ ...p, autoplay: !p.autoplay }))}
+              className={`relative h-[22px] w-[40px] rounded-full transition-colors ${prefs.autoplay ? 'bg-neutral-900' : 'bg-neutral-300'}`}
+            >
+              <span className="absolute top-[3px] size-4 rounded-full bg-white shadow transition-all" style={{ left: prefs.autoplay ? 21 : 3 }} />
+            </button>
+            <span className="text-neutral-400">{prefs.autoplay ? '播完接着下一首' : '播完停下'}</span>
+          </div>
+          <div className="mt-3 h-1 overflow-hidden rounded bg-neutral-900/15">
             <div className="h-full rounded bg-neutral-900" style={{ width: `${progress * 100}%` }} />
           </div>
+          {showPlaylist && (
+            <div className="mt-3 min-h-0 flex-1 overflow-y-auto rounded-2xl bg-white/55 p-2"
+              onClick={(e) => e.stopPropagation()} onPointerDown={(e) => e.stopPropagation()}>
+              <div className="px-2 pt-1 pb-2 text-xs font-semibold text-neutral-500">
+                {LOGIN_URLS[source].label}歌单 · 我喜欢的音乐（示例歌单，登录后同步真实歌单）
+              </div>
+              {DEMO.map((s, i) => (
+                <button
+                  key={i}
+                  onClick={() => { setIdx(i); setProgress(0); setPlaying(true) }}
+                  className={`flex w-full items-center gap-3 rounded-xl px-2.5 py-2 text-left text-sm hover:bg-white/80 ${i === idx ? 'bg-white font-semibold shadow-sm' : ''}`}
+                >
+                  {cover(34, '9px', s.hue)}
+                  <span className="min-w-0 flex-1 truncate">{s.title}<span className="ml-2 text-xs font-normal text-neutral-400">{s.artist}</span></span>
+                  {prefs.liked.includes(i) && <span className="text-red-500">♥</span>}
+                  {i === idx && <span className="text-xs text-neutral-400">{playing ? '播放中' : '已暂停'}</span>}
+                </button>
+              ))}
+            </div>
+          )}
           <button
             onClick={(e) => { e.stopPropagation(); openUrl(LOGIN_URLS[source].url, LOGIN_URLS[source].label) }}
             onPointerDown={(e) => e.stopPropagation()}
-            className="mt-3 w-full rounded-full bg-white/60 py-1.5 text-xs text-neutral-700 shadow-sm transition hover:bg-white"
+            className="mt-3 w-full shrink-0 rounded-full bg-white/60 py-1.5 text-xs text-neutral-700 shadow-sm transition hover:bg-white"
           >
-            登录{LOGIN_URLS[source].label}（程序内打开网页版）
+            登录{LOGIN_URLS[source].label}（程序内新开标签打开网页版）
           </button>
         </GlassCard>
       )}
