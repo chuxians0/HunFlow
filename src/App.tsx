@@ -57,7 +57,7 @@ export default function App() {
   const [notif, setNotif] = useState<null | { title: string; body: string }>(null)
   const [navError, setNavError] = useState<string | null>(null)
   const [stage, setStage] = useState({ x: 246, y: 14, w: 800, h: 600 })
-  const [heights, setHeights] = useState<Record<string, number>>({ search: 50, bookmark: 42, corner: 50 })
+  const [heights, setHeights] = useState<Record<string, number>>({ search: 42, bookmark: 42, corner: 42 })
   const [rootSize, setRootSize] = useState({ w: 1440, h: 900 })
   const [sidebarHover, setSidebarHover] = useState(false)
   const [music, setMusic] = useState<MusicState>(() => {
@@ -493,7 +493,7 @@ export default function App() {
   }, [])
 
   // 搜索建议下拉打开时藏起书签带，避免两层浮层互相遮挡
-  const bookmarkVisible = !settingsOpen && heights.search <= 50 && settings.bookmarkRows !== 'hidden' &&
+  const bookmarkVisible = !settingsOpen && heights.search <= 42 && settings.bookmarkRows !== 'hidden' &&
     (settings.bookmarkPinned || settings.bookmarkMode === 'always' ||
       (settings.bookmarkMode === 'auto' && (bmOpen || isBlank)))
 
@@ -804,7 +804,7 @@ export default function App() {
     <div ref={rootRef} data-theme={settings.theme}
       className={`shell-bg relative flex h-full flex-col overflow-hidden ${animClass}`} style={rootStyle}>
       {/* 工具栏：搜索/右上角子图层浮在这一行（真机），预览内嵌渲染 */}
-      <header className="flex h-[50px] shrink-0 items-center gap-2 px-3"
+      <header className="flex h-[42px] shrink-0 items-center gap-2 px-3"
         onMouseDown={dragWindow}
         onDoubleClick={(e) => {
           if ((e.target as HTMLElement).closest('button, input')) return

@@ -105,7 +105,7 @@ export function SearchChrome(props: { state: ChromeState; cb: ChromeCallbacks })
 
   const open = focused && suggestions.length > 0
   useEffect(() => {
-    cb.reportHeight('search', open ? 50 + Math.min(360, suggestions.length * 44 + 16) : 50)
+    cb.reportHeight('search', open ? 42 + Math.min(360, suggestions.length * 44 + 16) : 42)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, suggestions.length])
   useEffect(() => { setSel(0) }, [value])
@@ -125,9 +125,9 @@ export function SearchChrome(props: { state: ChromeState; cb: ChromeCallbacks })
         if ((e.target as HTMLElement).closest('button, input')) return
         cb.winAction('max')
       }}>
-      <div className="flex h-[50px] items-center gap-2.5 px-1">
+      <div className="flex h-[42px] items-center gap-2 px-1">
         {/* 后退 / 前进 / 刷新：JetBrains 分组按钮，与搜索框同高居中 */}
-        <div className="flex h-9 shrink-0 items-center gap-[1px] rounded-[9px] border p-[2px]"
+        <div className="flex h-8 shrink-0 items-center gap-[1px] rounded-[9px] border"
           style={{ background: 'var(--panel)', borderColor: 'var(--border)' }}>
           <button title="后退" className="btn" style={{ width: 36 }}
             onClick={() => { setCanForward(true); cb.history('back') }}>
@@ -150,7 +150,7 @@ export function SearchChrome(props: { state: ChromeState; cb: ChromeCallbacks })
             <Icon d="M20 12a8 8 0 1 1-2.34-5.66M20 3v4h-4" />
           </button>
         </div>
-        <div className="flex h-10 min-w-0 flex-1 items-center gap-1 rounded-lg border pr-1 pl-1 shadow-sm"
+        <div className="flex h-8 min-w-0 flex-1 items-center gap-1 rounded-lg border pr-1 pl-0.5 shadow-sm"
           style={{ background: 'var(--panel-solid)', borderColor: 'var(--border-strong)' }}>
           <button title="搜索" className="btn" style={{ color: 'var(--muted)' }} onClick={() => submit()}>
             <Icon circle d="m20 20-3.8-3.8" />
@@ -174,7 +174,7 @@ export function SearchChrome(props: { state: ChromeState; cb: ChromeCallbacks })
           <span className="flex shrink-0 gap-[2px] rounded-md p-[2px]" style={{ background: 'var(--bg)' }}>
             {([['google', 'Google'], ['bing', 'Bing']] as const).map(([k, label]) => (
               <button key={k} onClick={() => cb.updateSettings({ engine: k })}
-                className="flex h-8 items-center justify-center rounded-[6px] px-3.5 text-[12.5px]"
+                className="flex h-7 items-center justify-center rounded-[6px] px-3 text-[12.5px]"
                 style={s.engine === k
                   ? { background: 'var(--panel-solid)', color: 'var(--text)', fontWeight: 600, boxShadow: '0 1px 3px rgba(20,26,38,.14)' }
                   : { color: 'var(--muted)' }}>
@@ -186,7 +186,7 @@ export function SearchChrome(props: { state: ChromeState; cb: ChromeCallbacks })
       </div>
 
       {open && (
-        <div className="panel-solid anim-pop absolute top-[54px] right-1 left-[124px] rounded-xl p-1.5">
+        <div className="panel-solid anim-pop absolute top-[46px] right-1 left-[124px] rounded-xl p-1.5">
           {suggestions.map((it, i) => (
             <button
               key={i}
@@ -419,7 +419,7 @@ export function CornerChrome(props: { state: ChromeState; cb: ChromeCallbacks })
   const notif = state.notif
 
   useEffect(() => {
-    cb.reportHeight('corner', notif && s.notifPos !== 'off' ? 280 : 50)
+    cb.reportHeight('corner', notif && s.notifPos !== 'off' ? 272 : 42)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [notif, s.notifPos])
 
@@ -430,7 +430,7 @@ export function CornerChrome(props: { state: ChromeState; cb: ChromeCallbacks })
         if ((e.target as HTMLElement).closest('button, input')) return
         cb.winAction('max')
       }}>
-      <div className="flex h-[50px] items-center justify-end gap-2 px-1">
+      <div className="flex h-[42px] items-center justify-end gap-2 px-1">
         {s.winBtnPos === 'right' && (
           <div className="flex shrink-0 items-center gap-2">
             {s.winBtnStyle === 'mac'
@@ -493,7 +493,7 @@ export function CornerChrome(props: { state: ChromeState; cb: ChromeCallbacks })
       </div>
 
       {notif && s.notifPos !== 'off' && (
-        <div className="panel-solid anim-notif absolute top-[54px] right-1 w-[360px] max-w-[calc(100%-8px)] rounded-xl p-4">
+        <div className="panel-solid anim-notif absolute top-[46px] right-1 w-[360px] max-w-[calc(100%-8px)] rounded-xl p-4">
           <div className="flex items-center gap-2 text-xs tracking-wider" style={{ color: 'var(--muted)' }}>
             <span className="font-bold text-red-500">M</span>新邮件
             <button className="btn ml-auto" onClick={cb.closeNotif}>×</button>
