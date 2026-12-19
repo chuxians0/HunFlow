@@ -10,8 +10,10 @@ export type Settings = {
   autoFetchProfile: boolean
   showAccountName: boolean
   syncBookmarks: boolean
-  syncTabs: boolean
-  syncHistory: boolean
+  syncTabs: boolean // Google/Chrome 标签页（读本机 Sessions）
+  syncHistory: boolean // Google/Chrome 历史（读本机 History）
+  msSyncTabs: boolean // Microsoft/Edge 标签页
+  msSyncHistory: boolean // Microsoft/Edge 历史
   saveLoginState: boolean
   bookmarkMode: 'auto' | 'always' | 'never'
   bookmarkRows: 'all' | 'google' | 'microsoft' | 'hidden' // 旧版字段，保留兼容
@@ -43,6 +45,8 @@ export const defaultSettings: Settings = {
   syncBookmarks: true,
   syncTabs: false,
   syncHistory: false,
+  msSyncTabs: false,
+  msSyncHistory: false,
   saveLoginState: true,
   bookmarkMode: 'auto',
   bookmarkRows: 'all',
@@ -96,6 +100,33 @@ export async function emitTo(target: string, event: string, payload: unknown) {
   await emitTo(target, event, payload).catch(() => {})
 }
 
+// 账号资料：程序内登录后自动获取（Rust 侧带登录 cookie 请求账号页解析）。
+// 拿不到就 loggedIn=false 如实显示未登录，不用假头像假名字。
+export type AccountProfile = {
+  provider: 'google' | 'microsoft'
+  loggedIn: boolean
+  name: string
+  email: string
+  avatar: string | null
+  error: string | null
+}
+export type AccountState = {
+  google: AccountProfile | null
+  microsoft: AccountProfile | null
+  fetching: boolean
+}
+const ACCOUNT_KEY = 'hunflow-account'
+export function loadAccountCache(): AccountState {
+  try {
+    const p = JSON.parse(localStorage.getItem(ACCOUNT_KEY) || 'null')
+    if (p) return { google: p.google || null, microsoft: p.microsoft || null, fetching: false }
+  } catch { /* ignore */ }
+  return { google: null, microsoft: null, fetching: false }
+}
+export function saveAccountCache(a: AccountState) {
+  localStorage.setItem(ACCOUNT_KEY, JSON.stringify({ google: a.google, microsoft: a.microsoft }))
+}
+
 // 主界面广播给浮层图层（搜索/书签/右上角/音乐）的共享状态
 export type ChromeState = {
   settings: Settings
@@ -105,6 +136,25 @@ export type ChromeState = {
   notif: { title: string; body: string } | null
   music: MusicState
   playlistOpen: boolean
+  account: AccountState
+  browserSync: BrowserSyncState
+}
+
+// 同步标签页/历史：读本机 Chrome/Edge 本地数据，只读不上传
+export type HistoryEntry = {
+  source: 'chrome' | 'edge'; title: string; url: string
+  lastVisitMs: number; visitCount: number
+}
+export type BrowserTabEntry = { source: 'chrome' | 'edge'; title: string; url: string }
+export type BrowserSyncState = {
+  history: HistoryEntry[]
+  tabs: BrowserTabEntry[]
+  notes: string[]
+  loading: boolean
+  error: string | null
+}
+export const emptyBrowserSync: BrowserSyncState = {
+  history: [], tabs: [], notes: [], loading: false, error: null,
 }
 
 export function toUrl(input: string, engine: Settings['engine']): string {

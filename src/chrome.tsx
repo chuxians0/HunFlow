@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client'
 import { MusicBar, PlaylistPanel } from './MusicWidget'
 import { Favicon, hostOf } from './Favicon'
 import {
-  emitTo, flattenBookmarks, inTauri, loadMusic, loadSettings, toUrl,
+  emitTo, emptyBrowserSync, flattenBookmarks, inTauri, loadAccountCache, loadMusic, loadSettings, toUrl,
   type BmNode, type BookmarkSource, type ChromeState, type MusicAction, type Settings,
 } from './shared'
 import './styles.css'
@@ -65,6 +65,22 @@ export function SearchChrome(props: { state: ChromeState; cb: ChromeCallbacks })
         title: value.trim(), sub: '', url: toUrl(value, s.engine),
       })
     }
+    // 同步历史记录开启后，搜索建议里出现本机 Chrome/Edge 历史
+    if (s.syncHistory || s.msSyncHistory) {
+      for (const h of state.browserSync.history) {
+        if (items.length >= 8) break
+        if (h.source === 'chrome' && !s.syncHistory) continue
+        if (h.source === 'edge' && !s.msSyncHistory) continue
+        if (!q || h.title.toLowerCase().includes(q) || h.url.toLowerCase().includes(q)) {
+          if (!items.some((i) => i.url === h.url)) {
+            items.push({
+              kind: h.source === 'chrome' ? 'Chrome 历史' : 'Edge 历史',
+              title: h.title, sub: hostOf(h.url), url: h.url,
+            })
+          }
+        }
+      }
+    }
     const all = [
       ...flattenBookmarks(state.bookmarks?.chrome || []).map((b) => ({ ...b, src: 'Google 书签' })),
       ...flattenBookmarks(state.bookmarks?.edge || []).map((b) => ({ ...b, src: 'Microsoft 收藏' })),
@@ -84,7 +100,7 @@ export function SearchChrome(props: { state: ChromeState; cb: ChromeCallbacks })
       }
     }
     return items
-  }, [value, state.bookmarks, state.recent, s.engine])
+  }, [value, state.bookmarks, state.recent, state.browserSync.history, s.engine, s.syncHistory, s.msSyncHistory])
 
   const open = focused && suggestions.length > 0
   useEffect(() => {
@@ -427,22 +443,38 @@ export function CornerChrome(props: { state: ChromeState; cb: ChromeCallbacks })
             <circle cx="7.5" cy="7.5" r="1.6" fill={s.bookmarkPinned ? 'var(--text)' : 'currentColor'} stroke="none" />
           </svg>
         </button>
+        {(() => {
+          const g = state.account.google
+          const m = state.account.microsoft
+          const acct = g?.loggedIn ? g : m?.loggedIn ? m : null
+          return (
         <button
           onClick={() => cb.openSettings('账号与同步')}
-          title="账号（登录后自动获取头像和名字，待真机验证）"
+          title={acct ? `${acct.name}（${acct.email}）· ${acct.provider === 'google' ? 'Google' : 'Microsoft'} 已登录` : '未登录，点击去登录 Google / Microsoft'}
           className="flex h-8 shrink-0 items-center gap-2 rounded-lg px-2"
           style={{ color: 'var(--text-2)' }}
           onMouseEnter={(e) => { e.currentTarget.style.background = 'var(--hover)' }}
           onMouseLeave={(e) => { e.currentTarget.style.background = 'transparent' }}
         >
-          <span className="relative flex size-[26px] items-center justify-center rounded-full text-xs"
+          <span className="relative flex size-[26px] shrink-0 items-center justify-center rounded-full text-xs"
             style={{ background: 'var(--border)', color: 'var(--muted)' }}>
-            ?
-            <span className="absolute -right-[3px] -bottom-[3px] flex size-[13px] items-center justify-center rounded-full text-[8px] font-extrabold text-[#4285f4] shadow"
-              style={{ background: 'var(--panel-solid)' }}>G</span>
+            {acct?.avatar
+              ? <img src={acct.avatar} alt="" className="size-[26px] rounded-full object-cover" />
+              : acct ? <b style={{ color: 'var(--text)' }}>{(acct.name || '?').slice(0, 1).toUpperCase()}</b> : '?'}
+            <span className="absolute -right-[3px] -bottom-[3px] flex size-[13px] items-center justify-center rounded-full text-[8px] font-extrabold shadow"
+              style={{ background: 'var(--panel-solid)', color: acct?.provider === 'microsoft' ? '#00a4ef' : '#4285f4' }}>
+              {acct?.provider === 'microsoft' ? 'M' : 'G'}
+            </span>
           </span>
-          {s.showAccountName && <b className="text-[13px] font-medium" style={{ color: 'var(--muted)' }}>未登录</b>}
+          {s.showAccountName && (
+            <b className="max-w-[110px] truncate text-[13px] font-medium"
+              style={{ color: acct ? 'var(--text)' : 'var(--muted)' }}>
+              {acct ? acct.name : state.account.fetching ? '检测中…' : '未登录'}
+            </b>
+          )}
         </button>
+          )
+        })()}
       </div>
 
       {notif && s.notifPos !== 'off' && (
@@ -475,18 +507,23 @@ function ChromeLayer({ kind }: { kind: string }) {
     notif: null,
     music: loadMusic(),
     playlistOpen: false,
+    account: loadAccountCache(),
+    browserSync: emptyBrowserSync,
   }))
 
   useEffect(() => {
     document.body.style.background = 'transparent'
     if (!inTauri) return
+    let cancelled = false
     const uns: (() => void)[] = []
     ;(async () => {
       const { listen } = await import('@tauri-apps/api/event')
-      uns.push(await listen<ChromeState>('chrome-state', (e) => setState(e.payload)))
+      const un = await listen<ChromeState>('chrome-state', (e) => setState(e.payload))
+      if (cancelled) { un(); return }
+      uns.push(un)
       await emitTo('main', 'chrome-ready', { kind })
     })()
-    return () => uns.forEach((u) => u())
+    return () => { cancelled = true; uns.forEach((u) => u()) }
   }, [kind])
 
   const cb: ChromeCallbacks = {

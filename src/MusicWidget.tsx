@@ -225,11 +225,13 @@ export function PlaylistPanel(props: MusicProps) {
   const songs = allSongs(music)
   const visible = showAll ? songs.slice(0, Math.max(10, music.imported.length)) : songs.slice(0, 5)
 
+  // 注意：不要用 window blur 自动关闭。歌单是独立子图层，显隐/焦点
+  // 切换会触发 blur，v0.1.6 真机点歌单瞬间就被 blur 关掉、表现为
+  // 点击没响应。关闭只走歌单按钮开关、面板 × 按钮和 Esc。
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') closePlaylist() }
-    window.addEventListener('blur', closePlaylist)
     window.addEventListener('keydown', onKey)
-    return () => { window.removeEventListener('blur', closePlaylist); window.removeEventListener('keydown', onKey) }
+    return () => { window.removeEventListener('keydown', onKey) }
   }, [closePlaylist])
 
   const doImport = async () => {
@@ -323,6 +325,7 @@ export function PlaylistPanel(props: MusicProps) {
                 style={{ left: music.autoplay ? 21 : 3 }} />
             </button>
           </span>
+          <button title="收起歌单" onClick={closePlaylist} className="btn">×</button>
         </div>
 
         {music.source === 'netease' ? (
@@ -335,15 +338,16 @@ export function PlaylistPanel(props: MusicProps) {
                     ? `已登录 ${music.neteaseNickname} · ${music.neteasePlaylists.length} 个歌单`
                     : '网易云未登录，登录后自动同步你的歌单'}
               </span>
-              {music.neteaseLoggedIn ? (
-                <button onClick={() => act({ type: 'neteaseSync' })}
-                  className="flex h-8 shrink-0 items-center justify-center rounded-lg px-3 text-[12px] font-semibold"
-                  style={{ background: 'var(--hover)', color: 'var(--text-2)' }}>重新同步</button>
-              ) : (
-                <button onClick={() => openUnique('https://music.163.com/', '网易云音乐')}
-                  className="flex h-8 shrink-0 items-center justify-center rounded-lg px-3 text-[12px] font-semibold"
-                  style={{ background: 'var(--text)', color: 'var(--panel-solid)' }}>登录网易云</button>
-              )}
+              <button onClick={() => act({ type: 'neteaseSync' })}
+                className="flex h-8 shrink-0 items-center justify-center rounded-lg px-3 text-[12px] font-semibold"
+                style={{ background: 'var(--hover)', color: 'var(--text-2)' }}>
+                {music.neteaseSyncing ? '同步中…' : '重新同步'}
+              </button>
+              <button onClick={() => { closePlaylist(); openUnique('https://music.163.com/', '网易云音乐') }}
+                className="flex h-8 shrink-0 items-center justify-center rounded-lg px-3 text-[12px] font-semibold"
+                style={{ background: 'var(--text)', color: 'var(--panel-solid)' }}>
+                {music.neteaseLoggedIn ? '打开网易云' : '登录网易云'}
+              </button>
             </div>
             {music.neteaseError && (
               <p className="mt-1.5 text-[11px] leading-relaxed" style={{ color: '#e5484d' }}>{music.neteaseError}</p>

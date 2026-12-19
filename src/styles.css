@@ -111,8 +111,8 @@ input { user-select: text; -webkit-user-select: text; }
 .reduce-motion .anim-pop, .reduce-motion .anim-notif { animation: fade-in .12s ease; }
 .no-anim .anim-pop, .no-anim .anim-notif, .no-anim .anim-fade { animation: none; }
 
-.tab-row .tab-actions { opacity: 0; transition: opacity .12s; }
-.tab-row:hover .tab-actions, .tab-row.active .tab-actions { opacity: 1; }
+.tab-row .tab-actions { opacity: 1; }
+.tab-row .tab-close { opacity: 1 !important; pointer-events: auto; }
 .win-btn-mac .glyph { opacity: 0; }
 .win-btn-mac:hover .glyph { opacity: 1; }
 

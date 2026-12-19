@@ -42,9 +42,10 @@ fn webview_set_bounds(
     width: f64,
     height: f64,
     visible: bool,
-) {
+    force: bool,
+) -> Result<(), String> {
     if !CHILD_LABELS.contains(&label.as_str()) {
-        return;
+        return Err(format!("未知图层：{label}"));
     }
     let key = (
         x.round() as i32,
@@ -53,22 +54,30 @@ fn webview_set_bounds(
         height.max(1.0).round() as u32,
         visible,
     );
-    {
+    if !force {
         let mut applied = state.bounds_applied.lock().unwrap();
         if applied.get(&label) == Some(&key) {
-            return;
+            return Ok(());
         }
         applied.insert(label.clone(), key);
+    } else {
+        // force：用户点击开关图层时绕过缓存直接应用。缓存与真机实际
+        // 显隐一旦不一致（show 静默失败等），不绕过就会点了没反应。
+        state.bounds_applied.lock().unwrap().insert(label.clone(), key);
     }
-    if let Some(wv) = app.get_webview(&label) {
-        let _ = wv.set_position(Position::Logical(LogicalPosition::new(x, y)));
-        let _ = wv.set_size(Size::Logical(LogicalSize::new(width.max(1.0), height.max(1.0))));
-        if visible {
-            let _ = wv.show();
-        } else {
-            let _ = wv.hide();
-        }
+    let wv = app
+        .get_webview(&label)
+        .ok_or_else(|| format!("图层 {label} 不存在，程序内视图未就绪"))?;
+    wv.set_position(Position::Logical(LogicalPosition::new(x, y)))
+        .map_err(|e| format!("图层 {label} 定位失败：{e}"))?;
+    wv.set_size(Size::Logical(LogicalSize::new(width.max(1.0), height.max(1.0))))
+        .map_err(|e| format!("图层 {label} 尺寸设置失败：{e}"))?;
+    if visible {
+        wv.show().map_err(|e| format!("图层 {label} 显示失败：{e}"))?;
+    } else {
+        wv.hide().map_err(|e| format!("图层 {label} 隐藏失败：{e}"))?;
     }
+    Ok(())
 }
 
 // ---------- 书签：真实读取本机 Chrome / Edge 的 Bookmarks 文件 ----------
@@ -569,6 +578,592 @@ async fn netease_song(app: AppHandle, id: i64) -> Result<NeteaseSongPlay, String
     Ok(NeteaseSongPlay { audio_url, lyrics })
 }
 
+// ---------- 同步标签页 / 历史记录：读本机 Chrome / Edge 本地数据 ----------
+// 和书签同思路，只读本机文件、不上传。Google 对应 Chrome，
+// Microsoft 对应 Edge，开关分别控制。
+// 历史：History 是 SQLite，浏览器运行时被锁，先复制副本再只读查询
+// urls 表最近访问。标签：Sessions/Session_* 与 Tabs_* 会话文件里
+// 导航记录以 Pickle 形式存网址（UTF-8）与标题（UTF-16LE），扫描提取
+// 并去重；提取不到如实返回说明，不塞假标签。
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct HistoryEntry {
+    source: String, // chrome | edge
+    title: String,
+    url: String,
+    last_visit_ms: i64,
+    visit_count: i64,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct BrowserTabEntry {
+    source: String,
+    title: String,
+    url: String,
+}
+
+#[derive(Serialize)]
+struct BrowserSyncData {
+    history: Vec<HistoryEntry>,
+    tabs: Vec<BrowserTabEntry>,
+    notes: Vec<String>,
+}
+
+fn browser_user_data(kind: &str) -> Option<PathBuf> {
+    let local = std::env::var("LOCALAPPDATA").ok()?;
+    if local.is_empty() {
+        return None;
+    }
+    let base = PathBuf::from(local);
+    Some(match kind {
+        "chrome" => base.join("Google").join("Chrome").join("User Data"),
+        _ => base.join("Microsoft").join("Edge").join("User Data"),
+    })
+}
+
+fn profile_dirs(user_data: &PathBuf) -> Vec<PathBuf> {
+    let mut out = vec![];
+    if let Ok(entries) = std::fs::read_dir(user_data) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir()
+                && (p.join("History").is_file()
+                    || p.join("Sessions").is_dir()
+                    || p.file_name().map(|n| n == "Default").unwrap_or(false))
+            {
+                out.push(p);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn read_history_kind(kind: &str, notes: &mut Vec<String>) -> Vec<HistoryEntry> {
+    let label = if kind == "chrome" { "Chrome" } else { "Edge" };
+    let Some(user_data) = browser_user_data(kind) else {
+        notes.push(format!("当前系统不是 Windows，读不到 {label} 历史记录。"));
+        return vec![];
+    };
+    let mut out = vec![];
+    let mut found = false;
+    for profile in profile_dirs(&user_data) {
+        let hist = profile.join("History");
+        if !hist.is_file() {
+            continue;
+        }
+        found = true;
+        // 复制副本再读：浏览器运行时 History 被锁，直接打开会失败
+        let tmp = std::env::temp_dir().join(format!(
+            "hunflow-history-{kind}-{}.db",
+            std::process::id()
+        ));
+        if std::fs::copy(&hist, &tmp).is_err() {
+            notes.push(format!("{label} 历史记录文件复制失败（可能被占用），稍后再试。"));
+            continue;
+        }
+        let result = (|| -> Result<Vec<HistoryEntry>, String> {
+            let conn = rusqlite::Connection::open_with_flags(
+                &tmp,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .map_err(|e| e.to_string())?;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT url, title, last_visit_time, visit_count FROM urls \
+                     WHERE url LIKE 'http%' ORDER BY last_visit_time DESC LIMIT 300",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            let mut v = vec![];
+            for r in rows.flatten() {
+                let (url, title, chrome_time, visit_count) = r;
+                // Chrome 时间是 1601-01-01 起的微秒，转 Unix 毫秒
+                let last_visit_ms = if chrome_time > 0 {
+                    chrome_time / 1000 - 11644473600000
+                } else {
+                    0
+                };
+                v.push(HistoryEntry {
+                    source: kind.to_string(),
+                    title: title.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| url.clone()),
+                    url,
+                    last_visit_ms,
+                    visit_count,
+                });
+            }
+            Ok(v)
+        })();
+        let _ = std::fs::remove_file(&tmp);
+        match result {
+            Ok(mut v) => out.append(&mut v),
+            Err(e) => notes.push(format!("{label} 历史记录读取失败：{e}")),
+        }
+    }
+    if !found {
+        notes.push(format!("没有找到 {label} 的 History 文件，历史记录为空。"));
+    }
+    out.sort_by_key(|e| -e.last_visit_ms);
+    out.truncate(300);
+    out
+}
+
+/// 从会话文件字节里提取网址：导航记录里网址是明文 UTF-8。
+/// 标题是 UTF-16LE，取网址附近最像标题的一段；取不到用域名。
+fn extract_session_tabs(bytes: &[u8], source: &str) -> Vec<BrowserTabEntry> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut seen = std::collections::HashSet::new();
+    let mut out = vec![];
+    for scheme in ["https://", "http://"] {
+        let mut from = 0;
+        while let Some(rel) = text[from..].find(scheme) {
+            let start = from + rel;
+            let rest = &text[start..];
+            let end = rest
+                .find(|c: char| {
+                    c.is_whitespace()
+                        || c.is_control()
+                        || matches!(c, '"' | '\'' | '<' | '>' | '\\' | '\u{fffd}')
+                })
+                .unwrap_or(rest.len());
+            let url = rest[..end].trim_end_matches(['.', ',', ')', ']']).to_string();
+            from = start + scheme.len();
+            if url.len() < scheme.len() + 4
+                || url.contains("google.com/search")
+                || url.contains("bing.com/search")
+                || !seen.insert(url.clone())
+            {
+                continue;
+            }
+            // 标题：网址之后 2KB 内找 UTF-16LE 可读串（Pickle 里标题紧随导航）
+            let title_from = (start + url.len()).min(bytes.len());
+            let title = find_utf16_title(&bytes[title_from..(title_from + 4096).min(bytes.len())])
+                .unwrap_or_else(|| {
+                    url.split('/')
+                        .nth(2)
+                        .unwrap_or(&url)
+                        .to_string()
+                });
+            out.push(BrowserTabEntry {
+                source: source.to_string(),
+                title,
+                url,
+            });
+        }
+    }
+    out
+}
+
+fn find_utf16_title(bytes: &[u8]) -> Option<String> {
+    // 扫描 UTF-16LE 串：偶数位可读字符、奇数位多为 0（中文高字节非 0 也接受）
+    let mut best: Option<String> = None;
+    let mut i = 0;
+    while i + 8 < bytes.len() {
+        let mut units: Vec<u16> = vec![];
+        let mut j = i;
+        while j + 1 < bytes.len() {
+            let u = u16::from_le_bytes([bytes[j], bytes[j + 1]]);
+            let ok = (0x20..=0x7e).contains(&u)
+                || (0x4e00..=0x9fff).contains(&u)
+                || (0x3000..=0x30ff).contains(&u)
+                || (0xff00..=0xffef).contains(&u);
+            if !ok {
+                break;
+            }
+            units.push(u);
+            j += 2;
+            if units.len() > 80 {
+                break;
+            }
+        }
+        if units.len() >= 4 {
+            if let Ok(s) = String::from_utf16(&units) {
+                let s = s.trim().to_string();
+                let has_cjk = s.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+                let looks_url = s.contains("http") || s.contains("www.") || s.contains(".com");
+                if !looks_url
+                    && (has_cjk || s.contains(' '))
+                    && best.as_ref().map(|b| s.len() > b.len()).unwrap_or(true)
+                {
+                    best = Some(s);
+                }
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    best
+}
+
+fn read_tabs_kind(kind: &str, notes: &mut Vec<String>) -> Vec<BrowserTabEntry> {
+    let label = if kind == "chrome" { "Chrome" } else { "Edge" };
+    let Some(user_data) = browser_user_data(kind) else {
+        notes.push(format!("当前系统不是 Windows，读不到 {label} 标签页。"));
+        return vec![];
+    };
+    let mut out: Vec<BrowserTabEntry> = vec![];
+    let mut seen = std::collections::HashSet::new();
+    let mut found = false;
+    for profile in profile_dirs(&user_data) {
+        // Sessions 目录（新版）与根目录 Session/Tabs 文件（旧版）都看，
+        // 按修改时间取最新几个（当前会话 + 最近关闭/恢复会话）
+        let mut files: Vec<(std::time::SystemTime, PathBuf)> = vec![];
+        for dir in [profile.join("Sessions"), profile.clone()] {
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for e in entries.flatten() {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    if name.starts_with("Session_")
+                        || name.starts_with("Tabs_")
+                        || name == "Current Session"
+                        || name == "Current Tabs"
+                        || name == "Last Session"
+                        || name == "Last Tabs"
+                    {
+                        if let Ok(meta) = e.metadata() {
+                            if meta.is_file() {
+                                files.push((meta.modified().unwrap_or(std::time::UNIX_EPOCH), e.path()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        files.sort_by_key(|(t, _)| std::cmp::Reverse(*t));
+        for (_, path) in files.iter().take(4) {
+            found = true;
+            if let Ok(bytes) = std::fs::read(path) {
+                for tab in extract_session_tabs(&bytes, kind) {
+                    if seen.insert(tab.url.clone()) {
+                        out.push(tab);
+                    }
+                }
+            }
+        }
+    }
+    if !found {
+        notes.push(format!(
+            "没有找到 {label} 的 Sessions 会话文件，标签页为空（打开过 {label} 并留有标签后会自动出现）。"
+        ));
+    } else if out.is_empty() {
+        notes.push(format!(
+            "{label} 会话文件在，但没解析出标签网址（会话格式可能已变化）；历史记录同步不受影响。"
+        ));
+    }
+    out.truncate(100);
+    out
+}
+
+#[tauri::command]
+async fn read_browser_sync(
+    chrome_history: bool,
+    edge_history: bool,
+    chrome_tabs: bool,
+    edge_tabs: bool,
+) -> BrowserSyncData {
+    let mut notes = vec![];
+    let mut history = vec![];
+    let mut tabs = vec![];
+    if chrome_history {
+        history.extend(read_history_kind("chrome", &mut notes));
+    }
+    if edge_history {
+        history.extend(read_history_kind("edge", &mut notes));
+    }
+    if chrome_tabs {
+        tabs.extend(read_tabs_kind("chrome", &mut notes));
+    }
+    if edge_tabs {
+        tabs.extend(read_tabs_kind("edge", &mut notes));
+    }
+    history.sort_by_key(|e| -e.last_visit_ms);
+    history.truncate(300);
+    BrowserSyncData { history, tabs, notes }
+}
+
+// ---------- 账号头像/名字自动获取 ----------
+// 程序内登录 Google / Microsoft 后，用内容子 WebView 的登录 cookie
+// 请求账号页解析名字/邮箱/头像，右上角显示真实头像。拿不到如实返回
+// logged_in=false，不编假资料。
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct AccountProfile {
+    provider: String,
+    logged_in: bool,
+    name: String,
+    email: String,
+    avatar: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct AccountProfiles {
+    google: AccountProfile,
+    microsoft: AccountProfile,
+}
+
+fn cookie_header_for(app: &AppHandle, urls: &[&str]) -> String {
+    let Some(wv) = app.get_webview("content") else { return String::new() };
+    let mut seen = std::collections::HashSet::new();
+    let mut parts = vec![];
+    for u in urls {
+        let Ok(url) = u.parse::<tauri::Url>() else { continue };
+        if let Ok(cookies) = wv.cookies_for_url(url) {
+            for c in cookies {
+                if seen.insert(c.name().to_string()) {
+                    parts.push(format!("{}={}", c.name(), c.value()));
+                }
+            }
+        }
+    }
+    parts.join("; ")
+}
+
+fn unescape_html_json(s: &str) -> String {
+    s.replace("\\u003d", "=")
+        .replace("\\u0026", "&")
+        .replace("\\/", "/")
+        .replace("&amp;", "&")
+        .replace("\\\"", "\"")
+}
+
+/// 从 HTML/JSON 文本里找第一个邮箱
+fn find_email(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b != b'@' {
+            continue;
+        }
+        let mut start = i;
+        while start > 0 {
+            let c = bytes[start - 1] as char;
+            if c.is_ascii_alphanumeric() || "._%+-".contains(c) {
+                start -= 1;
+            } else {
+                break;
+            }
+        }
+        let mut end = i + 1;
+        while end < bytes.len() {
+            let c = bytes[end] as char;
+            if c.is_ascii_alphanumeric() || ".-".contains(c) {
+                end += 1;
+            } else {
+                break;
+            }
+        }
+        let cand = &text[start..end];
+        if cand.contains('.') && !cand.starts_with('@') && cand.len() > 5 {
+            return Some(cand.to_string());
+        }
+    }
+    None
+}
+
+/// 找 `"key":"value"` 形式的值
+fn json_str_value(text: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\":\"");
+    let i = text.find(&pat)? + pat.len();
+    let rest = &text[i..];
+    let end = rest.find('"')?;
+    let v = unescape_html_json(&rest[..end]);
+    if v.is_empty() { None } else { Some(v) }
+}
+
+async fn google_profile(app: &AppHandle) -> AccountProfile {
+    let mut p = AccountProfile {
+        provider: "google".into(),
+        logged_in: false,
+        name: String::new(),
+        email: String::new(),
+        avatar: None,
+        error: None,
+    };
+    let cookie = cookie_header_for(
+        app,
+        &[
+            "https://myaccount.google.com/",
+            "https://accounts.google.com/",
+            "https://www.google.com/",
+        ],
+    );
+    if !cookie.contains("SID=") && !cookie.contains("__Secure-1PSID=") && !cookie.contains("SAPISID=") {
+        p.error = Some("还没检测到 Google 登录".into());
+        return p;
+    }
+    let client = match netease_client() {
+        Ok(c) => c,
+        Err(e) => {
+            p.error = Some(e);
+            return p;
+        }
+    };
+    // 路线一：ListAccounts（Chromium 账号列表接口）
+    for url in [
+        "https://accounts.google.com/ListAccounts?gpsia=1&source=ChromiumBrowser&json=standard",
+        "https://accounts.google.com/ListAccounts?listAccounts=0&json=standard",
+    ] {
+        if let Ok(resp) = client
+            .get(url)
+            .header("Cookie", &cookie)
+            .header("Referer", "https://www.google.com/")
+            .send()
+            .await
+        {
+            if let Ok(text) = resp.text().await {
+                let body = text.trim_start_matches(")]}'").trim();
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
+                    // 形如 [["gaia.l.a.r",[["gaia.l.a",1,"名字","邮箱","头像URL",...]]]]
+                    if let Some(acct) = v
+                        .get(0)
+                        .and_then(|x| x.get(1))
+                        .and_then(|x| x.get(0))
+                    {
+                        let name = acct.get(2).and_then(|x| x.as_str()).unwrap_or("");
+                        let email = acct.get(3).and_then(|x| x.as_str()).unwrap_or("");
+                        let avatar = acct.get(4).and_then(|x| x.as_str());
+                        if !email.is_empty() {
+                            p.logged_in = true;
+                            p.name = name.to_string();
+                            p.email = email.to_string();
+                            p.avatar = avatar.map(|s| s.to_string());
+                            return p;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 路线二：myaccount.google.com 页面解析（名字/邮箱/头像都在页面数据里）
+    match client
+        .get("https://myaccount.google.com/")
+        .header("Cookie", &cookie)
+        .header("Accept-Language", "zh-CN,zh;q=0.9")
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            let final_url = resp.url().to_string();
+            let text = resp.text().await.unwrap_or_default();
+            if final_url.contains("accounts.google.com") || text.contains("ServiceLogin") {
+                p.error = Some("Google 登录已失效，请重新登录".into());
+                return p;
+            }
+            let clean = unescape_html_json(&text);
+            if let Some(email) = find_email(&clean) {
+                p.logged_in = true;
+                p.email = email.clone();
+                p.name = json_str_value(&clean, "name")
+                    .filter(|n| !n.contains('@') && n.len() < 60)
+                    .unwrap_or_else(|| email.split('@').next().unwrap_or("").to_string());
+                if let Some(i) = clean.find("https://lh3.googleusercontent.com/") {
+                    let rest = &clean[i..];
+                    let end = rest
+                        .find(|c: char| c == '"' || c == '\'' || c == '<' || c.is_whitespace())
+                        .unwrap_or(rest.len());
+                    let mut av = rest[..end].to_string();
+                    // 统一成小尺寸头像，避免原图过大
+                    if let Some(eq) = av.rfind('=') {
+                        av.truncate(eq);
+                    }
+                    p.avatar = Some(format!("{av}=s96-c"));
+                }
+                return p;
+            }
+            p.error = Some("已登录但没解析到账号资料".into());
+            p
+        }
+        Err(e) => {
+            p.error = Some(format!("Google 账号资料请求失败：{e}"));
+            p
+        }
+    }
+}
+
+async fn microsoft_profile(app: &AppHandle) -> AccountProfile {
+    let mut p = AccountProfile {
+        provider: "microsoft".into(),
+        logged_in: false,
+        name: String::new(),
+        email: String::new(),
+        avatar: None,
+        error: None,
+    };
+    let cookie = cookie_header_for(
+        app,
+        &[
+            "https://account.microsoft.com/",
+            "https://login.microsoftonline.com/",
+            "https://www.microsoft.com/",
+        ],
+    );
+    let has_auth = ["ESTSAUTH", "ESTSAUTHPERSISTENT", "MSPAuth", "RPSSecAuth"]
+        .iter()
+        .any(|k| cookie.contains(k));
+    if !has_auth {
+        p.error = Some("还没检测到 Microsoft 登录".into());
+        return p;
+    }
+    let client = match netease_client() {
+        Ok(c) => c,
+        Err(e) => {
+            p.error = Some(e);
+            return p;
+        }
+    };
+    match client
+        .get("https://account.microsoft.com/account/manage-my-account")
+        .header("Cookie", &cookie)
+        .header("Accept-Language", "zh-CN,zh;q=0.9")
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            let text = resp.text().await.unwrap_or_default();
+            let clean = unescape_html_json(&text);
+            p.logged_in = true;
+            if let Some(email) = find_email(&clean) {
+                p.email = email.clone();
+                p.avatar = Some(format!(
+                    "https://outlook.office.com/owa/service.svc/s/GetPersonaPhoto?email={}&size=HR96x96",
+                    email.replace('@', "%40")
+                ));
+            }
+            p.name = json_str_value(&clean, "displayName")
+                .or_else(|| json_str_value(&clean, "name"))
+                .filter(|n| !n.contains('@') && n.len() < 60)
+                .unwrap_or_else(|| {
+                    p.email.split('@').next().unwrap_or("Microsoft 账号").to_string()
+                });
+            p
+        }
+        Err(e) => {
+            p.error = Some(format!("Microsoft 账号资料请求失败：{e}"));
+            p
+        }
+    }
+}
+
+#[tauri::command]
+async fn account_profiles(app: AppHandle) -> AccountProfiles {
+    AccountProfiles {
+        google: google_profile(&app).await,
+        microsoft: microsoft_profile(&app).await,
+    }
+}
+
 pub fn run() {
     tauri::Builder::default()
         .manage(AppState::default())
@@ -579,7 +1174,9 @@ pub fn run() {
             content_history,
             resolve_qishui_share,
             netease_sync,
-            netease_song
+            netease_song,
+            account_profiles,
+            read_browser_sync
         ])
         .setup(|app| {
             let handle = app.handle().clone();

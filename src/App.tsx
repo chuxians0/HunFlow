@@ -1,29 +1,50 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  allSongs, emitTo, inTauri, invoke, loadMusic, loadSettings, resolveQishuiShare,
-  saveMusic, saveSettings,
-  type Bookmarks, type ChromeState, type MusicAction, type MusicState,
-  type Settings, type Song, type Tab,
+  allSongs, emitTo, inTauri, invoke, loadAccountCache, loadMusic, loadSettings,
+  resolveQishuiShare, saveAccountCache, saveMusic, saveSettings,
+  emptyBrowserSync,
+  type AccountProfile, type AccountState, type Bookmarks, type BrowserSyncState,
+  type ChromeState,
+  type MusicAction, type MusicState, type Settings, type Song, type Tab,
 } from './shared'
 import { Favicon, hostOf } from './Favicon'
 import { BookmarkChrome, CornerChrome, SearchChrome, type ChromeCallbacks } from './chrome'
 import { MusicBar, PlaylistPanel } from './MusicWidget'
 
-// v0.1.6：修点歌单闪一下（歌单拆独立固定尺寸图层，只显隐不缩放）、
-// 汽水分享链接导入真实播放、登录/音乐页只开一个标签不重复。
-// JetBrains 岛屿风格与子图层稳定架构保留。
+// v0.1.7 紧急修复：
+// - 歌单点不开：面板 blur 自动关闭在图层显隐时误触发，点开瞬间被关掉；
+//   去掉 blur 关闭，开关走 force 绕过边界缓存，失败弹提示不再没反应。
+// - Google/Microsoft 已登录但右上角未登录：接通账号资料自动获取。
+// - 同步标签页/历史记录是未接通半成品：禁用并标注，不再能拨动假装生效。
 
 const uid = () => Math.random().toString(36).slice(2, 9)
 const blankTab = (): Tab => ({ id: uid(), title: '新标签页', url: '', pinned: false })
 
 export default function App() {
-  const [settings, setSettings] = useState<Settings>(loadSettings)
+  const [settings, setSettings] = useState<Settings>(() => {
+    const s = loadSettings()
+    if (new URLSearchParams(location.search).has('seed-sync')) {
+      return { ...s, syncTabs: true, syncHistory: true, msSyncTabs: true, msSyncHistory: true }
+    }
+    return s
+  })
   const [tabs, setTabs] = useState<Tab[]>(() => {
     const s = loadSettings()
     if (s.restoreTabs) {
       try {
         const saved = JSON.parse(localStorage.getItem('hunflow-tabs') || '[]') as Tab[]
-        if (saved.length) return saved
+        if (saved.length) {
+          // 存量重复标签启动时自动合并：同网址只留一个（优先固定/第一个）
+          const seen = new Set<string>()
+          const merged = saved.filter((t) => {
+            if (!t.url) return true
+            const key = t.url.replace(/\/$/, '')
+            if (seen.has(key)) return false
+            seen.add(key)
+            return true
+          })
+          return merged.length ? merged : [blankTab()]
+        }
       } catch { /* ignore */ }
     }
     return [blankTab()]
@@ -47,6 +68,57 @@ export default function App() {
   })
   const [playlistOpen, setPlaylistOpen] = useState(
     () => new URLSearchParams(location.search).has('music-playlist'))
+  const [account, setAccount] = useState<AccountState>(loadAccountCache)
+  const accountRef = useRef(account)
+  accountRef.current = account
+  const fetchAccount = useCallback(async () => {
+    if (!inTauri || accountRef.current.fetching) return
+    setAccount((a) => ({ ...a, fetching: true }))
+    try {
+      const r = await invoke<{ google: AccountProfile; microsoft: AccountProfile }>('account_profiles')
+      const next: AccountState = { google: r.google, microsoft: r.microsoft, fetching: false }
+      setAccount(next)
+      saveAccountCache(next)
+    } catch {
+      setAccount((a) => ({ ...a, fetching: false }))
+    }
+  }, [])
+  useEffect(() => { fetchAccount() }, [fetchAccount])
+  const [browserSync, setBrowserSync] = useState<BrowserSyncState>(emptyBrowserSync)
+  const syncKey = `${settings.syncHistory}|${settings.msSyncHistory}|${settings.syncTabs}|${settings.msSyncTabs}`
+  const fetchBrowserSync = useCallback(async () => {
+    if (!inTauri) {
+      if (new URLSearchParams(location.search).has('seed-sync')) {
+        setBrowserSync({
+          loading: false, error: null, notes: ['网页预览种子数据，装到电脑上后读本机 Chrome / Edge 真实数据。'],
+          history: [
+            { source: 'chrome', title: 'Element Plus 组件库', url: 'https://element-plus.org/zh-CN/', lastVisitMs: Date.now() - 3600e3, visitCount: 12 },
+            { source: 'edge', title: 'Vue 官方文档', url: 'https://cn.vuejs.org/', lastVisitMs: Date.now() - 7200e3, visitCount: 5 },
+          ],
+          tabs: [
+            { source: 'chrome', title: 'Element Plus 按钮', url: 'https://element-plus.org/zh-CN/component/button.html' },
+            { source: 'edge', title: 'Apache ECharts', url: 'https://echarts.apache.org/' },
+          ],
+        })
+      }
+      return
+    }
+    const [ch, eh, ct, et] = syncKey.split('|').map((v) => v === 'true')
+    if (!ch && !eh && !ct && !et) {
+      setBrowserSync(emptyBrowserSync)
+      return
+    }
+    setBrowserSync((b) => ({ ...b, loading: true, error: null }))
+    try {
+      const r = await invoke<Omit<BrowserSyncState, 'loading' | 'error'>>('read_browser_sync', {
+        chromeHistory: ch, edgeHistory: eh, chromeTabs: ct, edgeTabs: et,
+      })
+      setBrowserSync({ ...r, loading: false, error: null })
+    } catch (e) {
+      setBrowserSync((b) => ({ ...b, loading: false, error: `同步读取失败：${e}` }))
+    }
+  }, [syncKey])
+  useEffect(() => { fetchBrowserSync() }, [fetchBrowserSync])
   const musicRef = useRef(music)
   musicRef.current = music
   // 书签自动隐藏：悬停顶部滑出，离开顶部区域限时收回。
@@ -64,6 +136,27 @@ export default function App() {
   const hideBookmarksNow = useCallback(() => {
     if (bmTimer.current) clearTimeout(bmTimer.current)
     setBmOpen(false)
+  }, [])
+  const rootSizeRef = useRef(rootSize)
+  rootSizeRef.current = rootSize
+  const togglePlaylist = useCallback(() => {
+    setPlaylistOpen((open) => {
+      const next = !open
+      if (inTauri) {
+        // 点击必有反馈：force 绕过边界缓存直接显隐，失败弹提示并回滚状态
+        const { w, h } = rootSizeRef.current
+        invoke('webview_set_bounds', {
+          label: 'playlist', x: 0, y: h - 40 - 460,
+          width: 428, height: 460, visible: next, force: true,
+        }).catch((e) => {
+          setPlaylistOpen(open)
+          setNavError(`歌单${next ? '打开' : '关闭'}失败：${e}`)
+          setTimeout(() => setNavError(null), 6000)
+        })
+        void w
+      }
+      return next
+    })
   }, [])
   const rootRef = useRef<HTMLDivElement>(null)
   const stageRef = useRef<HTMLDivElement>(null)
@@ -123,17 +216,48 @@ export default function App() {
     })
   }, [])
 
+  const tabsRef = useRef(tabs)
+  tabsRef.current = tabs
+  const activeIdRef = useRef(activeId)
+  activeIdRef.current = activeId
+  const lastOpenRef = useRef<{ url: string; at: number }>({ url: '', at: 0 })
+  const normUrl = (url: string) => url.trim().replace(/\/$/, '')
+  // 同网址已打开则切换过去，不重复开（书签/搜索/页面新窗口都适用）。
+  // 返回 true 表示已处理。连点/重复事件在 1 秒内同网址直接吞掉。
+  const openExisting = useCallback((url: string): boolean => {
+    const key = normUrl(url)
+    const now = Date.now()
+    if (lastOpenRef.current.url === key && now - lastOpenRef.current.at < 1000) return true
+    const existing = tabsRef.current.find((t) => t.url && normUrl(t.url) === key)
+    if (existing) {
+      lastOpenRef.current = { url: key, at: now }
+      setActiveId(existing.id)
+      setSettingsOpen(false)
+      if (inTauri) invoke('content_navigate', { url: existing.url }).catch(() => {})
+      return true
+    }
+    lastOpenRef.current = { url: key, at: now }
+    return false
+  }, [])
+
   const openInNewTab = useCallback((url: string, title?: string) => {
+    if (openExisting(url)) return
     const t = blankTab()
     setTabs((ts) => [...ts, t])
     setTimeout(() => navigate(t.id, url, title), 0)
-  }, [navigate])
+  }, [navigate, openExisting])
 
-  // 点书签/搜索新开标签，不刷新覆盖当前网站；当前是空白标签时复用
+  // 点书签/搜索：同网址已开只切换；当前空白标签复用；否则新开一个
   const openSmart = useCallback((url: string, title?: string) => {
-    if (!active?.url) navigate(active.id, url, title)
-    else openInNewTab(url, title)
-  }, [active, navigate, openInNewTab])
+    if (openExisting(url)) return
+    const cur = tabsRef.current.find((t) => t.id === activeIdRef.current)
+    if (cur && !cur.url) navigate(cur.id, url, title)
+    else {
+      const t = blankTab()
+      setTabs((ts) => [...ts, t])
+      setTimeout(() => navigate(t.id, url, title), 0)
+    }
+  }, [navigate, openExisting])
 
   // 登录/音乐页只开一个标签：已有同页标签就切换过去，不重复开
   // （修多次点登录开出一排重复汽水标签）。
@@ -146,7 +270,7 @@ export default function App() {
   }
   const openUnique = useCallback((url: string, title?: string) => {
     const key = uniqueKey(url)
-    const existing = tabs.find((t) => t.url && uniqueKey(t.url) === key)
+    const existing = tabsRef.current.find((t) => t.url && uniqueKey(t.url) === key)
     if (existing) {
       setActiveId(existing.id)
       setSettingsOpen(false)
@@ -156,7 +280,7 @@ export default function App() {
     }
     if (!active?.url) navigate(active.id, url, title)
     else openInNewTab(url, title)
-  }, [tabs, active, navigate, openInNewTab])
+  }, [active, navigate, openInNewTab])
 
   const switchTab = useCallback((t: Tab) => {
     setActiveId(t.id)
@@ -267,7 +391,10 @@ export default function App() {
           liked: prev.liked.includes(a.id) ? prev.liked.filter((x) => x !== a.id) : [...prev.liked, a.id],
         }))
         break
-      case 'source': setMusic((prev) => ({ ...prev, source: a.source })); break
+      case 'source':
+        setMusic((prev) => ({ ...prev, source: a.source }))
+        if (a.source === 'netease') await syncNetease()
+        break
       case 'autoplay': setMusic((prev) => ({ ...prev, autoplay: a.value })); break
       case 'import':
         setMusic((prev) => ({
@@ -294,15 +421,26 @@ export default function App() {
   }, [ensureAudio, syncNetease])
 
   const closeTab = (id: string) => {
-    setTabs((ts) => {
-      const next = ts.filter((t) => t.id !== id)
-      if (!next.length) { const t = blankTab(); setActiveId(t.id); return [t] }
-      if (id === activeId) {
-        setActiveId(next[0].id)
-        if (next[0].url && inTauri) invoke('content_navigate', { url: next[0].url }).catch((e) => setNavError(`程序内打开失败：${e}`))
+    // 点 × 立即关闭；关的是当前标签则切到相邻标签（优先右边，没有选左边）
+    const ts = tabsRef.current
+    const idx = ts.findIndex((t) => t.id === id)
+    if (idx < 0) return
+    const next = ts.filter((t) => t.id !== id)
+    if (!next.length) {
+      const t = blankTab()
+      setTabs([t])
+      setActiveId(t.id)
+      return
+    }
+    setTabs(next)
+    if (id === activeIdRef.current) {
+      const neighbor = next[Math.min(idx, next.length - 1)]
+      setActiveId(neighbor.id)
+      setSettingsOpen(false)
+      if (neighbor.url && inTauri) {
+        invoke('content_navigate', { url: neighbor.url }).catch((e) => setNavError(`程序内打开失败：${e}`))
       }
-      return next
-    })
+    }
   }
 
   const winAction = useCallback(async (action: 'min' | 'max' | 'close') => {
@@ -327,7 +465,9 @@ export default function App() {
     notif,
     music,
     playlistOpen,
-  }), [settings, bookmarks, active?.url, tabs, notif, music, playlistOpen])
+    account,
+    browserSync,
+  }), [settings, bookmarks, active?.url, tabs, notif, music, playlistOpen, account, browserSync])
 
   // 广播共享状态给四个浮层图层（去重，静止不重复发）
   const lastBroadcast = useRef('')
@@ -383,7 +523,12 @@ export default function App() {
     if (json === lastLayout.current) return
     lastLayout.current = json
     for (const [label, r] of Object.entries(rects)) {
-      invoke('webview_set_bounds', { label, ...r }).catch(() => {})
+      invoke('webview_set_bounds', { label, ...r, force: false }).catch((e) => {
+        if (label === 'playlist' && r.visible) {
+          setNavError(`歌单打开失败：${e}`)
+          setTimeout(() => setNavError(null), 6000)
+        }
+      })
     }
   }, [stage, heights, rootSize, settingsOpen, active?.url, bookmarkVisible, settings.musicEnabled, playlistOpen])
 
@@ -417,59 +562,69 @@ export default function App() {
   // 浮层图层 / 网页层事件
   useEffect(() => {
     if (!inTauri) return
+    // 监听注册是异步的：effect 频繁重跑时，旧 cleanup 可能在 listen()
+    // 返回前执行，uns 还是空的，监听器泄漏叠加——点一次触发多次、
+    // 开出好几个相同标签（真机点一个网站出现 5 次的根因）。
+    // cancelled 标记：注册完成时若已 cleanup，立即注销。
+    let cancelled = false
     const uns: (() => void)[] = []
+    const reg = (u: () => void) => { if (cancelled) u(); else uns.push(u) }
     ;(async () => {
       const { listen } = await import('@tauri-apps/api/event')
-      uns.push(await listen<{ url: string }>('content-url', (e) => {
+      reg(await listen<{ url: string }>('content-url', (e) => {
         setTabs((ts) => ts.map((t) => (t.id === activeId ? { ...t, url: e.payload.url } : t)))
         if (/music\.163\.com/.test(e.payload.url)) {
           // 登录后回到网易云页，自动同步真实歌单
           setTimeout(() => syncNetease(), 1500)
         }
+        if (/google\.com|microsoftonline\.com|microsoft\.com/.test(e.payload.url)) {
+          // 登录后自动获取头像和名字，右上角不再显示未登录
+          setTimeout(() => fetchAccount(), 1500)
+        }
       }))
-      uns.push(await listen<{ title: string }>('content-title', (e) => {
+      reg(await listen<{ title: string }>('content-title', (e) => {
         setTabs((ts) => ts.map((t) => (t.id === activeId && t.url ? { ...t, title: e.payload.title } : t)))
       }))
-      uns.push(await listen<{ url: string; title?: string }>('open-url', (e) => {
+      reg(await listen<{ url: string; title?: string }>('open-url', (e) => {
         // 登录类弹窗只开一个，其余链接新开标签
         if (/accounts\.google\.com|login\.microsoftonline\.com|music\.163\.com|music\.douyin\.com/.test(e.payload.url)) {
           openUnique(e.payload.url, e.payload.title)
         } else openInNewTab(e.payload.url, e.payload.title)
       }))
-      uns.push(await listen('chrome-ready', () => broadcast(true)))
-      uns.push(await listen<{ url: string; title?: string }>('chrome-open', (e) => openSmart(e.payload.url, e.payload.title)))
-      uns.push(await listen<{ url: string; title?: string }>('chrome-open-new', (e) => openUnique(e.payload.url, e.payload.title)))
-      uns.push(await listen<MusicAction>('chrome-music', (e) => { musicAct(e.payload) }))
-      uns.push(await listen('chrome-playlist-toggle', () => setPlaylistOpen((v) => !v)))
-      uns.push(await listen('chrome-playlist-close', () => setPlaylistOpen(false)))
-      uns.push(await listen<Partial<Settings>>('chrome-settings-patch', (e) => update(e.payload)))
-      uns.push(await listen('chrome-toggle-pin', () => {
+      reg(await listen('chrome-ready', () => broadcast(true)))
+      reg(await listen<{ url: string; title?: string }>('chrome-open', (e) => openSmart(e.payload.url, e.payload.title)))
+      reg(await listen<{ url: string; title?: string }>('chrome-open-new', (e) => openUnique(e.payload.url, e.payload.title)))
+      reg(await listen<MusicAction>('chrome-music', (e) => { musicAct(e.payload) }))
+      reg(await listen('chrome-playlist-toggle', () => togglePlaylist()))
+      reg(await listen('chrome-playlist-close', () => setPlaylistOpen(false)))
+      reg(await listen<Partial<Settings>>('chrome-settings-patch', (e) => update(e.payload)))
+      reg(await listen('chrome-toggle-pin', () => {
         update({ bookmarkPinned: !settings.bookmarkPinned })
         if (!settings.bookmarkPinned) keepBookmarks()
         else hideBookmarksNow()
       }))
-      uns.push(await listen<{ page: string }>('chrome-open-settings', (e) => {
+      reg(await listen<{ page: string }>('chrome-open-settings', (e) => {
         setSettingsPage(e.payload.page)
         setSettingsOpen(true)
       }))
-      uns.push(await listen('chrome-bookmark-show', () => {
+      reg(await listen('chrome-bookmark-show', () => {
         if (settings.bookmarkMode === 'auto' && !settings.bookmarkPinned) showBookmarksTemp()
       }))
-      uns.push(await listen('chrome-bookmark-keep', () => keepBookmarks()))
-      uns.push(await listen('chrome-bookmark-hide', () => {
+      reg(await listen('chrome-bookmark-keep', () => keepBookmarks()))
+      reg(await listen('chrome-bookmark-hide', () => {
         if (settings.bookmarkMode === 'auto' && !settings.bookmarkPinned && active?.url) hideBookmarksNow()
       }))
-      uns.push(await listen<{ action: string }>('chrome-history', (e) => {
+      reg(await listen<{ action: string }>('chrome-history', (e) => {
         invoke('content_history', { action: e.payload.action }).catch(() => {})
       }))
-      uns.push(await listen<{ action: 'min' | 'max' | 'close' }>('chrome-win', (e) => winAction(e.payload.action)))
-      uns.push(await listen('chrome-notif-close', () => setNotif(null)))
-      uns.push(await listen<{ kind: string; height: number; wide: boolean }>('chrome-size', (e) => {
+      reg(await listen<{ action: 'min' | 'max' | 'close' }>('chrome-win', (e) => winAction(e.payload.action)))
+      reg(await listen('chrome-notif-close', () => setNotif(null)))
+      reg(await listen<{ kind: string; height: number; wide: boolean }>('chrome-size', (e) => {
         setHeights((prev) => (prev[e.payload.kind] === e.payload.height ? prev : { ...prev, [e.payload.kind]: e.payload.height }))
       }))
     })()
-    return () => uns.forEach((u) => u())
-  }, [activeId, active?.url, openInNewTab, openSmart, openUnique, musicAct, syncNetease, update, settings.bookmarkPinned, settings.bookmarkMode, broadcast, winAction])
+    return () => { cancelled = true; uns.forEach((u) => u()) }
+  }, [activeId, active?.url, openInNewTab, openSmart, openUnique, musicAct, syncNetease, fetchAccount, togglePlaylist, update, settings.bookmarkPinned, settings.bookmarkMode, broadcast, winAction])
 
   // 主界面链接 / window.open 一律程序内新标签，绝不跳外部浏览器
   useEffect(() => {
@@ -531,7 +686,7 @@ export default function App() {
       setHeights((prev) => (prev[kind] === height ? prev : { ...prev, [kind]: height }))
     },
     musicAct: (a) => { musicAct(a) },
-    togglePlaylist: () => setPlaylistOpen((v) => !v),
+    togglePlaylist,
     closePlaylist: () => setPlaylistOpen(false),
   }
 
@@ -585,14 +740,19 @@ export default function App() {
         {t.url ? <Favicon url={t.url} size={16} /> : <span className="text-[11px] font-bold">＋</span>}
       </span>
       {sidebarExpanded && <span className="min-w-0 flex-1 truncate">{t.title}</span>}
-      {sidebarExpanded && (t.pinned
-        ? <button title="取消固定" className="btn" onClick={(e) => { e.stopPropagation(); setTabs((ts) => ts.map((x) => (x.id === t.id ? { ...x, pinned: false } : x))) }}>📌</button>
-        : (
-          <span className="tab-actions flex shrink-0 items-center">
-            <button title="固定" className="btn" onClick={(e) => { e.stopPropagation(); setTabs((ts) => ts.map((x) => (x.id === t.id ? { ...x, pinned: true } : x))) }}>📌</button>
-            <button title="关闭" className="btn" onClick={(e) => { e.stopPropagation(); closeTab(t.id) }}>×</button>
-          </span>
-        ))}
+      {sidebarExpanded && (
+        <span className="tab-actions flex shrink-0 items-center">
+          <button title={t.pinned ? '取消固定' : '固定'} className="btn"
+            onMouseDown={(e) => e.stopPropagation()}
+            onClick={(e) => { e.stopPropagation(); setTabs((ts) => ts.map((x) => (x.id === t.id ? { ...x, pinned: !x.pinned } : x))) }}>📌</button>
+          {/* 关闭 × 永远可见、32×32 点击区，固定标签也可关。
+              旧版 × 只在悬停时显形且固定标签没有 ×，真机表现为点关闭没响应。 */}
+          <button title="关闭标签" aria-label="关闭标签" className="btn tab-close"
+            style={{ position: 'relative', zIndex: 2, fontSize: 17 }}
+            onMouseDown={(e) => e.stopPropagation()}
+            onClick={(e) => { e.stopPropagation(); e.preventDefault(); closeTab(t.id) }}>×</button>
+        </span>
+      )}
     </div>
   )
 
@@ -653,6 +813,44 @@ export default function App() {
             {tabs.some((t) => t.pinned) && tabs.some((t) => !t.pinned) && <div className="h-2" />}
             {tabs.filter((t) => !t.pinned).map(tabRow)}
           </div>
+          {sidebarExpanded && (settings.syncTabs || settings.msSyncTabs) && (
+            <div className="mt-2 shrink-0 border-t pt-2" style={{ borderColor: 'var(--border)' }}>
+              <div className="flex items-center justify-between px-2 pb-1">
+                <span className="text-[12px] font-semibold" style={{ color: 'var(--text-2)' }}>
+                  浏览器标签{browserSync.loading ? ' · 读取中…' : ` · ${browserSync.tabs.length}`}
+                </span>
+                {browserSync.tabs.length > 0 && (
+                  <button title="全部导入为 HunFlow 标签" className="text-[11.5px] font-semibold"
+                    style={{ color: 'var(--accent)' }}
+                    onClick={() => browserSync.tabs.slice(0, 20).forEach((t) => openInNewTab(t.url, t.title))}>
+                    全部导入
+                  </button>
+                )}
+              </div>
+              <div className="scroll-thin max-h-[180px] overflow-y-auto">
+                {browserSync.tabs.length === 0 && (
+                  <p className="px-2 py-1 text-[11.5px] leading-relaxed" style={{ color: 'var(--muted)' }}>
+                    {browserSync.error || browserSync.notes[0] || '还没读到浏览器标签，打开 Chrome / Edge 留有标签后点设置里重新同步。'}
+                  </p>
+                )}
+                {browserSync.tabs.map((t, i) => (
+                  <div key={i} title={`${t.title}
+${t.url}`} onClick={() => openSmart(t.url, t.title)}
+                    className="flex min-h-[34px] cursor-pointer items-center gap-2 rounded-lg px-2 py-1 text-[12.5px]"
+                    style={{ color: 'var(--text-2)' }}
+                    onMouseEnter={(e) => { e.currentTarget.style.background = 'var(--hover)' }}
+                    onMouseLeave={(e) => { e.currentTarget.style.background = 'transparent' }}>
+                    <Favicon url={t.url} size={15} />
+                    <span className="min-w-0 flex-1 truncate">{t.title}</span>
+                    <span className="shrink-0 rounded px-1 text-[10px] font-bold"
+                      style={{ background: 'var(--hover)', color: t.source === 'chrome' ? '#4285f4' : '#00a4ef' }}>
+                      {t.source === 'chrome' ? 'G' : 'M'}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
           {sidebarExpanded ? (
             <>
               <button onClick={newTab}
@@ -683,6 +881,10 @@ export default function App() {
               <SettingsPage
                 settings={settings} update={update} page={settingsPage} setPage={setSettingsPage}
                 bookmarks={bookmarks}
+                account={account}
+                refreshAccount={fetchAccount}
+                browserSync={browserSync}
+                refreshBrowserSync={fetchBrowserSync}
                 openUrl={(url, title) => openUnique(url, title)}
                 previewNotif={() => {
                   setSettingsOpen(false)
@@ -755,10 +957,12 @@ function Seg<T extends string>({ value, options, onChange }: { value: T; options
     </div>
   )
 }
-function Switch({ on, onChange }: { on: boolean; onChange: (v: boolean) => void }) {
+function Switch({ on, onChange, disabled }: { on: boolean; onChange: (v: boolean) => void; disabled?: boolean }) {
   return (
-    <button onClick={() => onChange(!on)} className="relative h-[24px] w-[42px] shrink-0 rounded-full transition-colors"
-      style={{ background: on ? 'var(--accent)' : 'var(--border-strong)' }}>
+    <button disabled={disabled} title={disabled ? '尚未接通，不能开启' : undefined}
+      onClick={() => { if (!disabled) onChange(!on) }}
+      className="relative h-[24px] w-[42px] shrink-0 rounded-full transition-colors"
+      style={{ background: disabled ? 'var(--border)' : on ? 'var(--accent)' : 'var(--border-strong)', opacity: disabled ? 0.55 : 1, cursor: disabled ? 'not-allowed' : 'pointer' }}>
       <span className="absolute top-[3px] size-[18px] rounded-full bg-white shadow transition-all" style={{ left: on ? 21 : 3 }} />
     </button>
   )
@@ -790,6 +994,10 @@ function SettingsPage(props: {
   page: string
   setPage: (p: string) => void
   bookmarks: Bookmarks | null
+  account: AccountState
+  refreshAccount: () => void
+  browserSync: BrowserSyncState
+  refreshBrowserSync: () => void
   openUrl: (url: string, title: string) => void
   previewNotif: () => void
 }) {
@@ -816,7 +1024,7 @@ function SettingsPage(props: {
           <Card title="搜索引擎" desc="在顶部搜索框输入关键词时用哪个搜索。也可以直接点搜索框右边的 Google / Bing 切换。">
             <div className="py-3"><Seg value={s.engine} onChange={(v) => update({ engine: v })} options={[['google', 'Google（Chrome）'], ['bing', 'Bing（Edge）']]} /></div>
           </Card>
-          <Card title="账号头像与名字" desc="登录 Google 或 Microsoft 后自动获取头像和名字，显示在右上角。自动获取尚未接通，待真机验证；现在右上角显示「未登录」占位。">
+          <Card title="账号头像与名字" desc="登录 Google 或 Microsoft 后自动获取头像和名字，显示在右上角。检测不到登录时如实显示未登录。">
             <Row title="自动获取头像与名字" desc="账号改名或换头像后，这里跟着更新（待验证）"><Switch on={s.autoFetchProfile} onChange={(v) => update({ autoFetchProfile: v })} /></Row>
             <Row title="在右上角显示名字" desc="关掉后只显示头像"><Switch on={s.showAccountName} onChange={(v) => update({ showAccountName: v })} /></Row>
           </Card>
@@ -826,18 +1034,70 @@ function SettingsPage(props: {
         </>}
 
         {page === '账号与同步' && <>
-          <Card title="Google 账号" desc="在程序内打开 Google 登录页，登录状态保存在程序里，之后打开其他网站可直接用 Google 账号登录，不跳转 Chrome。Google 是否拦截内嵌 WebView 登录，待真机验证。">
-            <div className="py-3">
-              <button onClick={() => props.openUrl('https://accounts.google.com/', 'Google 登录')} className="flex h-9 items-center rounded-lg px-5 text-sm font-semibold" style={{ background: 'var(--text)', color: 'var(--panel-solid)' }}>在程序内登录 Google</button>
+          <Card title="Google 账号" desc="在程序内打开 Google 登录页，登录状态保存在程序里，之后打开其他网站可直接用 Google 账号登录，不跳转 Chrome。登录后自动获取头像和名字显示在右上角。">
+            <div className="flex items-center gap-3 py-3">
+              {props.account.google?.loggedIn ? (
+                <>
+                  {props.account.google.avatar
+                    ? <img src={props.account.google.avatar} alt="" className="size-10 rounded-full object-cover" />
+                    : <span className="flex size-10 items-center justify-center rounded-full font-bold" style={{ background: 'var(--selected)' }}>{(props.account.google.name || '?').slice(0, 1).toUpperCase()}</span>}
+                  <span className="min-w-0 flex-1">
+                    <b className="block truncate">{props.account.google.name}</b>
+                    <small className="mono block truncate" style={{ color: 'var(--muted)' }}>{props.account.google.email}</small>
+                  </span>
+                  <span className="text-[12px] font-semibold" style={{ color: '#1a7f37' }}>已登录</span>
+                </>
+              ) : (
+                <span className="min-w-0 flex-1 text-sm" style={{ color: 'var(--muted)' }}>
+                  {props.account.fetching ? '正在检测登录状态…' : props.account.google?.error || '未登录'}
+                </span>
+              )}
+              <button onClick={props.refreshAccount} className="flex h-9 shrink-0 items-center rounded-lg border px-4 text-sm font-semibold" style={{ borderColor: 'var(--border-strong)', color: 'var(--text)' }}>重新检测</button>
+              <button onClick={() => props.openUrl('https://accounts.google.com/', 'Google 登录')} className="flex h-9 shrink-0 items-center rounded-lg px-5 text-sm font-semibold" style={{ background: 'var(--text)', color: 'var(--panel-solid)' }}>{props.account.google?.loggedIn ? '切换账号' : '在程序内登录 Google'}</button>
             </div>
             <Row title="同步书签" desc="当前版本读取本机 Chrome 的书签文件显示；账号云同步待验证"><Switch on={s.syncBookmarks} onChange={(v) => update({ syncBookmarks: v })} /></Row>
-            <Row title="同步标签页" desc="待验证，尚未接通"><Switch on={s.syncTabs} onChange={(v) => update({ syncTabs: v })} /></Row>
-            <Row title="同步历史记录" desc="待验证，尚未接通"><Switch on={s.syncHistory} onChange={(v) => update({ syncHistory: v })} /></Row>
-          </Card>
-          <Card title="Microsoft 账号" desc="在程序内打开 Microsoft 登录页，登录状态保存在程序里，不跳转 Edge。">
-            <div className="py-3">
-              <button onClick={() => props.openUrl('https://login.microsoftonline.com/', 'Microsoft 登录')} className="flex h-9 items-center rounded-lg border px-5 text-sm font-semibold" style={{ borderColor: 'var(--border-strong)', color: 'var(--text)' }}>在程序内登录 Microsoft</button>
+            <Row title="同步标签页" desc={`读本机 Chrome 的 Sessions 会话文件，左侧标签栏显示浏览器标签可一键打开/导入。已读到 ${props.browserSync.tabs.filter((t) => t.source === 'chrome').length} 个。只读本机，不上传。`}>
+              <Switch on={s.syncTabs} onChange={(v) => update({ syncTabs: v })} />
+            </Row>
+            <Row title="同步历史记录" desc={`读本机 Chrome 的 History 历史文件（复制副本读，不锁浏览器），搜索建议里出现历史记录。已读到 ${props.browserSync.history.filter((h) => h.source === 'chrome').length} 条。只读本机，不上传。`}>
+              <Switch on={s.syncHistory} onChange={(v) => update({ syncHistory: v })} />
+            </Row>
+            <div className="flex items-center gap-3 py-3">
+              <button onClick={props.refreshBrowserSync} className="flex h-9 items-center rounded-lg border px-4 text-sm font-semibold" style={{ borderColor: 'var(--border-strong)', color: 'var(--text)' }}>
+                {props.browserSync.loading ? '同步中…' : '重新同步'}
+              </button>
+              <span className="min-w-0 flex-1 text-[12.5px]" style={{ color: props.browserSync.error ? '#e5484d' : 'var(--muted)' }}>
+                {props.browserSync.error || props.browserSync.notes.join(' ')}
+              </span>
             </div>
+          </Card>
+          <Card title="Microsoft 账号" desc="在程序内打开 Microsoft 登录页，登录状态保存在程序里，不跳转 Edge。登录后自动获取名字显示。">
+            <div className="flex items-center gap-3 py-3">
+              {props.account.microsoft?.loggedIn ? (
+                <>
+                  {props.account.microsoft.avatar
+                    ? <img src={props.account.microsoft.avatar} alt="" className="size-10 rounded-full object-cover" />
+                    : <span className="flex size-10 items-center justify-center rounded-full font-bold" style={{ background: 'var(--selected)' }}>{(props.account.microsoft.name || '?').slice(0, 1).toUpperCase()}</span>}
+                  <span className="min-w-0 flex-1">
+                    <b className="block truncate">{props.account.microsoft.name}</b>
+                    <small className="mono block truncate" style={{ color: 'var(--muted)' }}>{props.account.microsoft.email}</small>
+                  </span>
+                  <span className="text-[12px] font-semibold" style={{ color: '#1a7f37' }}>已登录</span>
+                </>
+              ) : (
+                <span className="min-w-0 flex-1 text-sm" style={{ color: 'var(--muted)' }}>
+                  {props.account.fetching ? '正在检测登录状态…' : props.account.microsoft?.error || '未登录'}
+                </span>
+              )}
+              <button onClick={props.refreshAccount} className="flex h-9 shrink-0 items-center rounded-lg border px-4 text-sm font-semibold" style={{ borderColor: 'var(--border-strong)', color: 'var(--text)' }}>重新检测</button>
+              <button onClick={() => props.openUrl('https://login.microsoftonline.com/', 'Microsoft 登录')} className="flex h-9 shrink-0 items-center rounded-lg border px-5 text-sm font-semibold" style={{ borderColor: 'var(--border-strong)', color: 'var(--text)' }}>{props.account.microsoft?.loggedIn ? '切换账号' : '在程序内登录 Microsoft'}</button>
+            </div>
+            <Row title="同步标签页" desc={`读本机 Edge 的 Sessions 会话文件，左侧标签栏显示浏览器标签可一键打开/导入。已读到 ${props.browserSync.tabs.filter((t) => t.source === 'edge').length} 个。只读本机，不上传。`}>
+              <Switch on={s.msSyncTabs} onChange={(v) => update({ msSyncTabs: v })} />
+            </Row>
+            <Row title="同步历史记录" desc={`读本机 Edge 的 History 历史文件，搜索建议里出现历史记录。已读到 ${props.browserSync.history.filter((h) => h.source === 'edge').length} 条。只读本机，不上传。`}>
+              <Switch on={s.msSyncHistory} onChange={(v) => update({ msSyncHistory: v })} />
+            </Row>
           </Card>
           <Card title="网站登录状态">
             <Row title="保存网站登录状态" desc="网站的 Cookie 存在程序自己的数据目录里，关掉重开不用重新登录"><Switch on={s.saveLoginState} onChange={(v) => update({ saveLoginState: v })} /></Row>
@@ -935,7 +1195,7 @@ function SettingsPage(props: {
 
         {page === '关于' && <>
           <Card title="混流 HunFlow" desc="JetBrains 岛屿风格的极简标签页软件：主面板访问资料，左侧标签，书签单行切换，音乐默认不开启。">
-            <Row title="版本"><span className="mono text-sm">v0.1.6</span></Row>
+            <Row title="版本"><span className="mono text-sm">v0.1.7</span></Row>
             <Row title="名字" desc="混流 HunFlow，以混屿的「混」起名"><span /></Row>
             <Row title="归属"><span className="text-sm">© 2026 混屿工作室 · chuxians</span></Row>
             <Row title="说明" desc="个人开源项目，完全免费。收费卖本工具的一律是骗子，请只从官方仓库下载。"><span /></Row>
