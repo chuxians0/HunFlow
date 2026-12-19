@@ -1,3 +1,5 @@
+mod soda;
+
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -405,27 +407,28 @@ fn close_tab_webview(app: AppHandle, tab_id: String) {
 // 在 Rust 侧抓取解析（前端 fetch 有 CORS 问题），返回给前端导入播放。
 // 音频流是签名地址会过期，前端播放前按分享链接重新解析。
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
-struct LyricLine {
-    start_ms: i64,
-    end_ms: i64,
-    text: String,
+pub struct LyricLine {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub text: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
-struct SharedSong {
-    id: String,
-    title: String,
-    artist: String,
-    cover: Option<String>,
-    duration: Option<f64>,
-    lyrics: Vec<LyricLine>,
-    audio_url: Option<String>,
-    share_url: String,
-    track_id: Option<String>,
-    netease_id: Option<i64>,
+pub struct SharedSong {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub cover: Option<String>,
+    pub duration: Option<f64>,
+    pub lyrics: Vec<LyricLine>,
+    pub audio_url: Option<String>,
+    pub share_url: String,
+    pub track_id: Option<String>,
+    pub netease_id: Option<i64>,
+    pub soda_cache: bool,
 }
 
 #[tauri::command]
@@ -502,6 +505,7 @@ async fn resolve_qishui_share(url: String) -> Result<SharedSong, String> {
         share_url: url,
         track_id,
         netease_id: None,
+        soda_cache: false,
     })
 }
 
@@ -513,10 +517,10 @@ async fn resolve_qishui_share(url: String) -> Result<SharedSong, String> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct NeteasePlaylist {
-    id: i64,
+    pub id: i64,
     name: String,
     count: i64,
-    cover: Option<String>,
+    pub cover: Option<String>,
     own: bool,
 }
 
@@ -534,8 +538,8 @@ struct NeteaseSync {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct NeteaseSongPlay {
-    audio_url: Option<String>,
-    lyrics: Vec<LyricLine>,
+    pub audio_url: Option<String>,
+    pub lyrics: Vec<LyricLine>,
 }
 
 fn netease_cookie_header(app: &AppHandle) -> Result<String, String> {
@@ -641,6 +645,7 @@ async fn netease_playlist_songs(
                     share_url: format!("https://music.163.com/song?id={id}"),
                     track_id: None,
                     netease_id: Some(id),
+                    soda_cache: false,
                 });
             }
         }
@@ -854,7 +859,7 @@ async fn netease_song(app: AppHandle, id: i64) -> Result<NeteaseSongPlay, String
 #[serde(rename_all = "camelCase")]
 struct HistoryEntry {
     source: String, // chrome | edge
-    title: String,
+    pub title: String,
     url: String,
     last_visit_ms: i64,
     visit_count: i64,
@@ -864,7 +869,7 @@ struct HistoryEntry {
 #[serde(rename_all = "camelCase")]
 struct BrowserTabEntry {
     source: String,
-    title: String,
+    pub title: String,
     url: String,
 }
 
@@ -1742,7 +1747,11 @@ pub fn run() {
             clear_cache,
             log_event,
             read_startup_log,
-            reload_chrome_layers
+            reload_chrome_layers,
+            soda::soda_cache_songs,
+            soda::soda_now_playing,
+            soda::soda_control,
+            soda::soda_launch
         ])
         .setup(|app| {
             let handle = app.handle().clone();
