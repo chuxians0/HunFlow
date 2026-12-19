@@ -97,11 +97,16 @@ async fn overlay_set(
 }
 
 #[tauri::command]
-async fn overlay_hide(app: AppHandle, state: tauri::State<'_, AppState>, kind: String) {
+async fn overlay_hide(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    kind: String,
+) -> Result<(), String> {
     if let Some(slot) = overlay_slot(&state, &kind) {
         slot.lock().unwrap().visible = false;
     }
     apply_overlay(&app, &kind);
+    Ok(())
 }
 
 fn create_overlay(app: &AppHandle, kind: &str, focusable: bool) {
