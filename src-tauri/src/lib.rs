@@ -2,9 +2,9 @@ use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use tauri::{
-    webview::{NewWindowResponse, WebviewBuilder},
-    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Position, Size, WebviewUrl,
-    WindowEvent,
+    webview::{NewWindowResponse, WebviewBuilder, WebviewWindowBuilder},
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalPosition, Position, Size,
+    WebviewUrl, WindowEvent,
 };
 
 #[derive(Default)]
@@ -16,9 +16,112 @@ struct ContentBounds {
     visible: bool,
 }
 
+#[derive(Default, Clone, Copy)]
+struct OverlayState {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    visible: bool,
+}
+
 #[derive(Default)]
 struct AppState {
     bounds: Mutex<ContentBounds>,
+    music: Mutex<OverlayState>,
+    dropdown: Mutex<OverlayState>,
+    main_focused: Mutex<bool>,
+}
+
+impl AppState {
+    fn new() -> Self {
+        Self { main_focused: Mutex::new(true), ..Default::default() }
+    }
+}
+
+// ---------- 覆盖层窗口（音乐 / 书签下拉） ----------
+// 原生子 WebView 永远盖在主窗口 HTML 之上，浮层要真正浮在网页上、
+// 又不推挤网页，只能用跟随主窗口的透明覆盖层窗口（尺寸恰好等于组件本身，
+// 不挡网页其他区域）。位置由 Rust 按主窗口内框位置统一换算：
+// 主窗口移动/缩放/最小化/失焦时在这里同步，上一版悬浮窗不跟随、被裁切
+// 是因为没做这层同步。偏移量一律是相对主窗口客户区的逻辑像素。
+
+fn overlay_slot<'a>(state: &'a AppState, kind: &str) -> Option<&'a Mutex<OverlayState>> {
+    match kind {
+        "music" => Some(&state.music),
+        "dropdown" => Some(&state.dropdown),
+        _ => None,
+    }
+}
+
+fn apply_overlay(app: &AppHandle, kind: &str) {
+    let state = app.state::<AppState>();
+    let Some(slot) = overlay_slot(&state, kind) else { return };
+    let o = *slot.lock().unwrap();
+    let (Some(main), Some(win)) = (app.get_window("main"), app.get_webview_window(kind)) else {
+        return;
+    };
+    let focused = *state.main_focused.lock().unwrap();
+    let minimized = main.is_minimized().unwrap_or(false);
+    if !o.visible || minimized || !focused {
+        let _ = win.hide();
+        return;
+    }
+    let Ok(inner) = main.inner_position() else { return };
+    let scale = main.scale_factor().unwrap_or(1.0);
+    let _ = win.set_size(Size::Logical(LogicalSize::new(o.width.max(1.0), o.height.max(1.0))));
+    let _ = win.set_position(Position::Physical(PhysicalPosition::new(
+        inner.x + (o.x * scale).round() as i32,
+        inner.y + (o.y * scale).round() as i32,
+    )));
+    let _ = win.show();
+}
+
+#[tauri::command]
+async fn overlay_set(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    kind: String,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    visible: bool,
+) -> Result<(), String> {
+    {
+        let slot = overlay_slot(&state, &kind).ok_or("未知覆盖层")?;
+        *slot.lock().unwrap() = OverlayState { x, y, width, height, visible };
+    }
+    apply_overlay(&app, &kind);
+    Ok(())
+}
+
+#[tauri::command]
+async fn overlay_hide(app: AppHandle, state: tauri::State<'_, AppState>, kind: String) {
+    if let Some(slot) = overlay_slot(&state, &kind) {
+        slot.lock().unwrap().visible = false;
+    }
+    apply_overlay(&app, &kind);
+}
+
+fn create_overlay(app: &AppHandle, kind: &str, focusable: bool) {
+    // setup 阶段主线程创建，避免同步命令里建窗死锁。
+    let url = format!("overlay.html?kind={kind}");
+    match WebviewWindowBuilder::new(app, kind, WebviewUrl::App(url.into()))
+        .transparent(true)
+        .decorations(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .shadow(false)
+        .focusable(focusable)
+        .visible(false)
+        .inner_size(10.0, 10.0)
+        .build()
+    {
+        Ok(_) => {}
+        Err(e) => eprintln!("创建覆盖层 {kind} 失败：{e}"),
+    }
 }
 
 // ---------- 书签：真实读取本机 Chrome / Edge 的 Bookmarks 文件 ----------
@@ -174,12 +277,14 @@ fn content_history(app: AppHandle, action: String) {
 
 pub fn run() {
     tauri::Builder::default()
-        .manage(AppState::default())
+        .manage(AppState::new())
         .invoke_handler(tauri::generate_handler![
             read_bookmarks,
             content_set_bounds,
             content_navigate,
-            content_history
+            content_history,
+            overlay_set,
+            overlay_hide
         ])
         .setup(|app| {
             // 预创建程序内子 WebView（主线程、about:blank、隐藏）。
@@ -195,6 +300,7 @@ pub fn run() {
                     .unwrap_or_else(|_| PathBuf::from("webview-data"));
                 let app_nav = handle.clone();
                 let app_new = handle.clone();
+                let app_title = handle.clone();
                 let builder = WebviewBuilder::new(
                     "content",
                     WebviewUrl::External("about:blank".parse().unwrap()),
@@ -214,6 +320,16 @@ pub fn run() {
                         }
                         "about" | "data" | "blob" => true,
                         _ => false,
+                    }
+                })
+                .on_document_title_changed(move |_wv, title| {
+                    // 标签显示网页真实标题，不再用域名截断冒充。
+                    if !title.trim().is_empty() {
+                        let _ = app_title.emit_to(
+                            "main",
+                            "content-title",
+                            serde_json::json!({ "title": title }),
+                        );
                     }
                 })
                 .on_new_window(move |url, _features| {
@@ -242,13 +358,56 @@ pub fn run() {
                     Err(e) => eprintln!("预创建程序内网页视图失败：{e}"),
                 }
             }
+            // 音乐组件（不可聚焦，点击不抢主窗口焦点）与书签下拉
+            // （可聚焦，点外部失焦即关闭）两个透明覆盖层。
+            create_overlay(&handle, "music", false);
+            create_overlay(&handle, "dropdown", true);
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { .. } = event {
-                if window.label() == "main" {
-                    window.app_handle().exit(0);
+            let app = window.app_handle();
+            match event {
+                WindowEvent::CloseRequested { .. } => {
+                    if window.label() == "main" {
+                        app.exit(0);
+                    }
                 }
+                // 主窗口移动/缩放/最小化/焦点变化时，覆盖层立刻跟随，
+                // 不留在原地、不浮到其他程序上面。
+                WindowEvent::Moved(_) | WindowEvent::Resized(_) if window.label() == "main" => {
+                    apply_overlay(app, "music");
+                    apply_overlay(app, "dropdown");
+                    if let Ok(size) = window.inner_size() {
+                        let scale = window.scale_factor().unwrap_or(1.0);
+                        let _ = app.emit_to(
+                            "music",
+                            "main-size",
+                            serde_json::json!({
+                                "w": size.width as f64 / scale,
+                                "h": size.height as f64 / scale,
+                            }),
+                        );
+                    }
+                }
+                WindowEvent::Focused(focused) if window.label() == "main" => {
+                    // 焦点转到书签下拉覆盖层不算主窗口失焦，否则下拉刚打开就被自己藏掉。
+                    let dd_focused = app
+                        .get_webview_window("dropdown")
+                        .map(|w| w.is_focused().unwrap_or(false))
+                        .unwrap_or(false);
+                    *app.state::<AppState>().main_focused.lock().unwrap() = *focused || dd_focused;
+                    apply_overlay(app, "music");
+                    apply_overlay(app, "dropdown");
+                }
+                // 书签下拉失焦（点网页/主界面/其他程序）即关闭，
+                // 并通知主界面清掉展开状态，不写死。
+                WindowEvent::Focused(false) if window.label() == "dropdown" => {
+                    let state = app.state::<AppState>();
+                    state.dropdown.lock().unwrap().visible = false;
+                    apply_overlay(app, "dropdown");
+                    let _ = app.emit_to("main", "dropdown-closed", serde_json::json!({}));
+                }
+                _ => {}
             }
         })
         .run(tauri::generate_context!())
