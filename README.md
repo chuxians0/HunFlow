@@ -7,6 +7,7 @@ JetBrains New UI 岛屿风格的极简标签页软件：灰底 + 白色/浅灰�
 ## v0.2.1（歌词平滑扫光 + 系统代理）
 
 - 底部一行歌词打磨：旧版逐字硬切换、末字突然变淡。改 requestAnimationFrame 连续插值播放时间（真实音频读 audio.currentTime，示例/汽水本机外推柔和校正），整行渐变背景裁剪按句内进度连续扫光，边缘约 1.5 字柔和过渡；换行淡入上移；减少动态时整行高亮。网易云/汽水/导入都适用。
+- 音乐组件可在设置→展示开关：关闭后状态栏与歌单入口消失、主面板向下占满不留空白，状态记住。
 - 外部请求走 Windows 系统代理：读取注册表 Internet Settings（ProxyEnable/ProxyServer/ProxyOverride，支持 http/https/socks 分协议写法），账号/网易云/汽水统一走代理，修 v2rayN 系统代理下 Google 账号资料直连失败；账号请求失败自动重试，ListAccounts 备用路线保留；错误提示改人话，不露原始英文报错。
 
 ## v0.2.0（本机汽水音乐接入）
