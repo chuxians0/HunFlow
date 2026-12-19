@@ -1,0 +1,50 @@
+@import 'tailwindcss';
+
+@font-face {
+  font-family: 'JetBrains Mono';
+  src: url('/fonts/JetBrainsMono-Regular.woff2') format('woff2');
+  font-weight: 400;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'JetBrains Mono';
+  src: url('/fonts/JetBrainsMono-Bold.woff2') format('woff2');
+  font-weight: 700;
+  font-display: swap;
+}
+
+@theme {
+  --font-sans: MiSans, 'PingFang SC', 'Microsoft YaHei', ui-sans-serif, system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono', Consolas, ui-monospace, monospace;
+}
+
+html, body, #root { height: 100%; }
+body {
+  font-family: var(--font-sans);
+  background: #fff;
+  color: #111;
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+}
+input { user-select: text; -webkit-user-select: text; }
+.mono { font-family: var(--font-mono); }
+.scroll-thin::-webkit-scrollbar { width: 8px; height: 8px; }
+.scroll-thin::-webkit-scrollbar-thumb { background: #ddd; border-radius: 8px; }
+.scroll-thin::-webkit-scrollbar-track { background: transparent; }
+
+@keyframes slide-down { from { opacity: 0; transform: translateY(-10px); } to { opacity: 1; transform: translateY(0); } }
+@keyframes fade-in { from { opacity: 0; } to { opacity: 1; } }
+@keyframes pop-in { 0% { opacity: 0; transform: scale(.92) translateY(8px); } 60% { opacity: 1; transform: scale(1.02) translateY(-2px); } 100% { opacity: 1; transform: scale(1) translateY(0); } }
+@keyframes slide-in-right { from { opacity: 0; transform: translateX(40px); } to { opacity: 1; transform: translateX(0); } }
+.anim-slide-down { animation: slide-down var(--anim-dur, .32s) cubic-bezier(.22, 1.2, .36, 1); }
+.anim-pop { animation: pop-in var(--anim-dur, .38s) cubic-bezier(.22, 1.25, .36, 1); }
+.anim-fade { animation: fade-in .25s ease; }
+.anim-notif { animation: slide-in-right var(--anim-dur, .38s) cubic-bezier(.22, 1.2, .36, 1); }
+.reduce-motion .anim-slide-down, .reduce-motion .anim-pop, .reduce-motion .anim-notif { animation: fade-in .18s ease; }
+.no-anim .anim-slide-down, .no-anim .anim-pop, .no-anim .anim-notif, .no-anim .anim-fade { animation: none; }
+
+.tab-row .tab-actions { opacity: 0; transition: opacity .15s; }
+.tab-row:hover .tab-actions, .tab-row.active .tab-actions { opacity: 1; }
+.win-btn-mac .glyph { opacity: 0; }
+.win-btn-mac:hover .glyph { opacity: 1; }

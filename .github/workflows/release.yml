@@ -1,0 +1,77 @@
+name: Release Windows EXE
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Set version
+        shell: bash
+        run: echo "VERSION=$(node -p "require('./package.json').version")" >> "$GITHUB_ENV"
+      - run: npm install
+      - run: npx tauri build
+      - name: Prepare release notes and checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          exe="$(ls src-tauri/target/release/bundle/nsis/*.exe | head -n 1)"
+          echo "EXE_PATH=$exe" >> "$GITHUB_ENV"
+          sha="$(sha256sum "$exe" | cut -d' ' -f1)"
+          {
+            echo "## 混流 HunFlow v${VERSION}"
+            echo
+            echo "极简标签页软件原型：左侧标签栏、收藏行自动隐藏、程序内打开网站、液态玻璃音乐组件。"
+            echo
+            echo "### 本版包含"
+            echo "- 左侧标签栏：已固定 / 刚打开分组，图钉固定、× 关闭、+ 新建，Ctrl+T / Ctrl+Tab。"
+            echo "- 顶部搜索/链接栏：网址回车程序内打开，关键词用当前搜索引擎搜，Google / Bing 可切换。"
+            echo "- 收藏行自动隐藏：Google 书签 + Microsoft 收藏夹两行，平时隐藏，鼠标移到顶部、点书签图标或 Ctrl+Shift+B 滑下；新标签页自动显示。书签直接读取本机 Chrome / Edge 的书签文件。"
+            echo "- 程序内打开网站：登录状态保存在程序自己的数据目录，不跳转 Chrome / Edge。"
+            echo "- 音乐组件：Mac 液态玻璃，触碰出上一首/暂停/下一首，点击展开歌词胶囊，可拖到任意位置并靠边吸附。汽水 / 网易云登录在程序内打开网页版。"
+            echo "- 设置页：通用、账号与同步、展示、外观（窗口按钮位置/样式、动画）、通知、隐私、快捷键、关于。"
+            echo
+            echo "### 待真机验证（如实说明）"
+            echo "- Google 登录是否被内嵌 WebView 拦截，未验证。"
+            echo "- 汽水 / 网易云真实播放与实时歌词尚未接通，音乐组件里是标注了「示例」的演示内容。"
+            echo "- 邮件新通知检测尚未接通，设置里可预览通知样式。"
+            echo "- v0.1 多个标签共用一个程序内网页视图，切换标签时重新导航，标签保留各自网址。"
+            echo
+            echo "### 安装"
+            echo "- 下载下方 \`HunFlow_${VERSION}_x64-setup.exe\` 双击安装；如遇 SmartScreen 提示，点「更多信息 → 仍要运行」（安装包尚未代码签名）。"
+            echo
+            echo "### 防骗提示"
+            echo "- © 2026 混屿工作室 · chuxians，个人开源项目，完全免费。收费卖本工具的一律是骗子，请只从本仓库下载。"
+            echo
+            echo "### 安装包校验"
+            echo "- 文件：\`$(basename "$exe")\`"
+            echo "- SHA-256：\`$sha\`"
+          } > release-notes.md
+          cat release-notes.md
+      - name: Upload artifact (manual run)
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: HunFlow-EXE
+          path: src-tauri/target/release/bundle/nsis/*.exe
+          if-no-files-found: error
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: 混流 HunFlow v${{ env.VERSION }}
+          body_path: release-notes.md
+          files: src-tauri/target/release/bundle/nsis/*.exe
+          fail_on_unmatched_files: true
