@@ -18,6 +18,16 @@ import { MusicBar, PlaylistPanel } from './MusicWidget'
 // - 同步标签页/历史记录是未接通半成品：禁用并标注，不再能拨动假装生效。
 
 const uid = () => Math.random().toString(36).slice(2, 9)
+// 任何后台请求不许无限转圈：超时就报错保留缓存，界面先可用
+const invokeTimeout = async <T,>(cmd: string, args: Record<string, unknown> | undefined, ms: number): Promise<T> => {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      invoke<T>(cmd, args),
+      new Promise<T>((_, reject) => { timer = setTimeout(() => reject(new Error(`超过 ${Math.round(ms / 1000)} 秒没响应，已保留上次结果`)), ms) }),
+    ])
+  } finally { if (timer) clearTimeout(timer) }
+}
 const blankTab = (): Tab => ({ id: uid(), title: '新标签页', url: '', pinned: false })
 
 export default function App() {
@@ -75,7 +85,7 @@ export default function App() {
     if (!inTauri || accountRef.current.fetching) return
     setAccount((a) => ({ ...a, fetching: true }))
     try {
-      const r = await invoke<{ google: AccountProfile; microsoft: AccountProfile }>('account_profiles')
+      const r = await invokeTimeout<{ google: AccountProfile; microsoft: AccountProfile }>('account_profiles', undefined, 12000)
       const next: AccountState = { google: r.google, microsoft: r.microsoft, fetching: false }
       setAccount(next)
       saveAccountCache(next)
@@ -83,7 +93,8 @@ export default function App() {
       setAccount((a) => ({ ...a, fetching: false }))
     }
   }, [])
-  useEffect(() => { fetchAccount() }, [fetchAccount])
+  // 启动先出界面，账号检测延后后台跑，不阻塞首屏
+  useEffect(() => { const t = setTimeout(fetchAccount, 600); return () => clearTimeout(t) }, [fetchAccount])
   const [browserSync, setBrowserSync] = useState<BrowserSyncState>(emptyBrowserSync)
   const [cacheBytes, setCacheBytes] = useState<number | null>(null)
   const [cacheBanner, setCacheBanner] = useState(false)
@@ -104,7 +115,8 @@ export default function App() {
       if (r.overThreshold) setCacheBanner(true)
     } catch { /* ignore */ }
   }, [])
-  useEffect(() => { refreshCacheInfo() }, [refreshCacheInfo])
+  // 缓存扫描最慢，延后 4 秒后台跑
+  useEffect(() => { const t = setTimeout(refreshCacheInfo, 4000); return () => clearTimeout(t) }, [refreshCacheInfo])
   const clearCache = useCallback(async (reloadPage = false) => {
     if (!inTauri) {
       setCacheBytes(0)
@@ -150,9 +162,9 @@ export default function App() {
     }
     setBrowserSync((b) => ({ ...b, loading: true, error: null }))
     try {
-      const r = await invoke<Omit<BrowserSyncState, 'loading' | 'error'>>('read_browser_sync', {
+      const r = await invokeTimeout<Omit<BrowserSyncState, 'loading' | 'error'>>('read_browser_sync', {
         chromeHistory: ch, edgeHistory: eh, chromeTabs: ct, edgeTabs: et,
-      })
+      }, 10000)
       setBrowserSync({ ...r, loading: false, error: null })
     } catch (e) {
       setBrowserSync((b) => ({ ...b, loading: false, error: `同步读取失败：${e}` }))
@@ -363,9 +375,9 @@ export default function App() {
     if (!inTauri) return
     setMusic((m) => ({ ...m, neteaseSyncing: true, neteaseError: null }))
     try {
-      const r = await invoke<NeteaseSyncResult>('netease_sync', {
+      const r = await invokeTimeout<NeteaseSyncResult>('netease_sync', {
         playlistId: playlistId ?? (musicRef.current.neteasePlaylistId || null),
-      })
+      }, 15000)
       setMusic((m) => ({
         ...m,
         neteaseSyncing: false,
@@ -384,7 +396,8 @@ export default function App() {
     }
   }, [])
   // 启动自动检测登录并同步；之后在程序内打开网易云页也触发
-  useEffect(() => { syncNetease() }, [syncNetease])
+  // 音乐默认不开启，网易云同步延后后台跑，面板打开先显示上次歌单
+  useEffect(() => { const t = setTimeout(() => syncNetease(), 1200); return () => clearTimeout(t) }, [syncNetease])
 
   const musicAct = useCallback(async (a: MusicAction) => {
     const m = musicRef.current
@@ -433,7 +446,7 @@ export default function App() {
         break
       case 'source':
         setMusic((prev) => ({ ...prev, source: a.source }))
-        if (a.source === 'netease') await syncNetease()
+        if (a.source === 'netease') void syncNetease() // 先开界面，后台同步带「同步中」提示
         break
       case 'autoplay': setMusic((prev) => ({ ...prev, autoplay: a.value })); break
       case 'import':
@@ -866,11 +879,22 @@ export default function App() {
                 {browserSync.tabs.length > 0 && (
                   <button title="全部导入为 HunFlow 标签" className="text-[11.5px] font-semibold"
                     style={{ color: 'var(--accent)' }}
-                    onClick={() => browserSync.tabs.slice(0, 20).forEach((t) => openInNewTab(t.url, t.title))}>
+                    onClick={() => {
+                      const seen = new Set(tabsRef.current.map((x) => normUrl(x.url || '')))
+                      browserSync.tabs.forEach((t) => {
+                        const k = normUrl(t.url)
+                        if (seen.has(k)) return
+                        seen.add(k)
+                        openInNewTab(t.url, t.title)
+                      })
+                    }}>
                     全部导入
                   </button>
                 )}
               </div>
+              <p className="px-2 pb-1 text-[11px] leading-relaxed" style={{ color: 'var(--muted)' }}>
+                Chrome/Edge 正在打开的标签，点开在混流打开
+              </p>
               <div className="scroll-thin max-h-[180px] overflow-y-auto">
                 {browserSync.tabs.length === 0 && (
                   <p className="px-2 py-1 text-[11.5px] leading-relaxed" style={{ color: 'var(--muted)' }}>
@@ -1119,7 +1143,7 @@ function SettingsPage(props: {
               <button onClick={() => props.openUrl('https://accounts.google.com/', 'Google 登录')} className="flex h-9 shrink-0 items-center rounded-lg px-5 text-sm font-semibold" style={{ background: 'var(--text)', color: 'var(--panel-solid)' }}>{props.account.google?.loggedIn ? '切换账号' : '在程序内登录 Google'}</button>
             </div>
             <Row title="同步书签" desc="当前版本读取本机 Chrome 的书签文件显示；账号云同步待验证"><Switch on={s.syncBookmarks} onChange={(v) => update({ syncBookmarks: v })} /></Row>
-            <Row title="同步标签页" desc={`读本机 Chrome 的 Sessions 会话文件，左侧标签栏显示浏览器标签可一键打开/导入。已读到 ${props.browserSync.tabs.filter((t) => t.source === 'chrome').length} 个。只读本机，不上传。`}>
+            <Row title="同步标签页" desc={`只读本机 Chrome 最新的 Sessions 会话文件并重放，只显示当前打开的标签（关闭的、历史导航不算），不走 Google 账号云同步。已读到 ${props.browserSync.tabs.filter((t) => t.source === 'chrome').length} 个。只读本机，不上传。`}>
               <Switch on={s.syncTabs} onChange={(v) => update({ syncTabs: v })} />
             </Row>
             <Row title="同步历史记录" desc={`读本机 Chrome 的 History 历史文件（复制副本读，不锁浏览器），搜索建议里出现历史记录。已读到 ${props.browserSync.history.filter((h) => h.source === 'chrome').length} 条。只读本机，不上传。`}>
@@ -1155,7 +1179,7 @@ function SettingsPage(props: {
               <button onClick={props.refreshAccount} className="flex h-9 shrink-0 items-center rounded-lg border px-4 text-sm font-semibold" style={{ borderColor: 'var(--border-strong)', color: 'var(--text)' }}>重新检测</button>
               <button onClick={() => props.openUrl('https://login.microsoftonline.com/', 'Microsoft 登录')} className="flex h-9 shrink-0 items-center rounded-lg border px-5 text-sm font-semibold" style={{ borderColor: 'var(--border-strong)', color: 'var(--text)' }}>{props.account.microsoft?.loggedIn ? '切换账号' : '在程序内登录 Microsoft'}</button>
             </div>
-            <Row title="同步标签页" desc={`读本机 Edge 的 Sessions 会话文件，左侧标签栏显示浏览器标签可一键打开/导入。已读到 ${props.browserSync.tabs.filter((t) => t.source === 'edge').length} 个。只读本机，不上传。`}>
+            <Row title="同步标签页" desc={`只读本机 Edge 最新的 Sessions 会话文件并重放，只显示当前打开的标签（关闭的、历史导航不算），不走 Microsoft 账号云同步。已读到 ${props.browserSync.tabs.filter((t) => t.source === 'edge').length} 个。只读本机，不上传。`}>
               <Switch on={s.msSyncTabs} onChange={(v) => update({ msSyncTabs: v })} />
             </Row>
             <Row title="同步历史记录" desc={`读本机 Edge 的 History 历史文件，搜索建议里出现历史记录。已读到 ${props.browserSync.history.filter((h) => h.source === 'edge').length} 条。只读本机，不上传。`}>
