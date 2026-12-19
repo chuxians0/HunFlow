@@ -28,3 +28,11 @@ Tauri 2 + React 19 + TypeScript + Tailwind CSS v4。`npm install && npm run taur
 ## 许可
 
 MIT。液态玻璃组件来自 OneMoreThink liquid-glass-ui（MIT），字体 MiSans / JetBrains Mono 按各自许可内嵌。
+
+
+## v0.1.1 修复
+
+- 点击无响应（第一优先级）：子 WebView 改为启动时预创建，命令只做 navigate，修复 Windows 上同步命令里创建 WebView 死锁冻住界面；标题栏拖动区只在空白处拖窗，不再吞按钮点击；取消独立透明音乐悬浮窗（不再盖点击、不再被裁切、不再与主窗口脱节），音乐组件内嵌主窗口 DOM，展开时网页区内缩让位。
+- 书签/搜索/设置链接/音乐登录/页面内新窗口一律程序内打开，外部协议拦截，绝不跳 Chrome / Edge；打开失败在界面内报错，不回退外部浏览器。
+- 书签与标签图标实时获取真实网站 favicon（站点 /favicon.ico 优先，失败换真实图标服务按域名取，本地缓存），抓不到才字母占位；文件夹为黄色文件夹图标。
+- 书签文件夹下拉改为 Chrome 式纯白菜单：圆角、阴影、图标+标题、悬停高亮、过长滚动、子文件夹右箭头飞出。
