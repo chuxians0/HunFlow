@@ -23,7 +23,7 @@ export type ChromeCallbacks = {
   showBookmarks: () => void
   keepBookmarks: () => void
   hideBookmarks: () => void
-  history: (action: 'back' | 'forward' | 'reload') => void
+  history: (action: 'back' | 'forward' | 'reload' | 'stop') => void
   clearCacheReload: () => void
   winAction: (action: 'min' | 'max' | 'close') => void
   closeNotif: () => void
@@ -51,6 +51,7 @@ export function SearchChrome(props: { state: ChromeState; cb: ChromeCallbacks })
   const [sel, setSel] = useState(0)
   const [canForward, setCanForward] = useState(false)
   const inputRef = useRef<HTMLInputElement>(null)
+  const longPressRef = useRef(false)
 
   useEffect(() => { if (!focused) setValue(state.activeUrl) }, [state.activeUrl, focused])
 
@@ -139,15 +140,27 @@ export function SearchChrome(props: { state: ChromeState; cb: ChromeCallbacks })
             <Icon d="m9.5 5.5 6.5 6.5-6.5 6.5" />
           </button>
           <span className="mx-[1px] h-5 w-px shrink-0" style={{ background: 'var(--border)' }} />
-          <button title="刷新（长按或右键：清缓存并刷新）" className="btn" style={{ width: 36 }}
-            onContextMenu={(e) => { e.preventDefault(); cb.clearCacheReload() }}
+          <button
+            title={state.pageLoading ? '停止加载' : '刷新（长按或右键：清缓存并刷新）'}
+            className="btn" style={{ width: 36 }}
+            onContextMenu={(e) => { e.preventDefault(); if (!state.pageLoading) cb.clearCacheReload() }}
             onMouseDown={() => {
-              const t = setTimeout(() => cb.clearCacheReload(), 650)
+              longPressRef.current = false
+              const t = setTimeout(() => {
+                longPressRef.current = true
+                if (!state.pageLoading) cb.clearCacheReload()
+              }, 650)
               const clear = () => { clearTimeout(t); window.removeEventListener('mouseup', clear) }
               window.addEventListener('mouseup', clear)
             }}
-            onClick={() => cb.history('reload')}>
-            <Icon d="M20 12a8 8 0 1 1-2.34-5.66M20 3v4h-4" />
+            onClick={() => {
+              // 长按已触发清缓存时吞掉随后的 click，不重复刷新
+              if (longPressRef.current) { longPressRef.current = false; return }
+              cb.history(state.pageLoading ? 'stop' : 'reload')
+            }}>
+            {state.pageLoading
+              ? <Icon d="M6 6l12 12M18 6L6 18" />
+              : <Icon d="M20 12a8 8 0 1 1-2.34-5.66M20 3v4h-4" />}
           </button>
         </div>
         <div className="flex h-8 min-w-0 flex-1 items-center gap-1 overflow-hidden rounded-lg border pr-[3px] pl-0.5 shadow-sm"
@@ -307,7 +320,7 @@ export function BookmarkChrome(props: { state: ChromeState; cb: ChromeCallbacks 
     <div data-theme={s.theme} className={`relative h-full w-full ${animClass(s)}`}>
       <div
         ref={stripRef}
-        className="anim-fade absolute top-0 right-0 left-0 flex h-[42px] items-center gap-1 border-b px-2"
+        className="anim-fade absolute top-0 right-0 left-0 flex h-[42px] items-center gap-1 overflow-hidden border-b px-3"
         style={{ background: 'var(--panel)', borderColor: 'var(--border)', borderRadius: '18px 18px 0 0' }}
         onMouseEnter={() => cb.keepBookmarks()}
         onMouseLeave={() => { if (!openFolder) cb.hideBookmarks() }}
@@ -325,7 +338,7 @@ export function BookmarkChrome(props: { state: ChromeState; cb: ChromeCallbacks 
           }}
         >
           {source === 'google' ? 'G' : 'M'}
-          <span className="absolute -right-1 -bottom-1 flex size-[14px] items-center justify-center rounded-full text-[8px] text-white"
+          <span className="absolute -right-[3px] -bottom-[3px] flex size-[14px] border border-white items-center justify-center rounded-full text-[8px] text-white"
             style={{ background: 'var(--accent)' }}>⇄</span>
         </button>
         <div className="relative flex min-w-0 flex-1 items-center">
@@ -333,7 +346,7 @@ export function BookmarkChrome(props: { state: ChromeState; cb: ChromeCallbacks 
             <>
               <div className="pointer-events-none absolute top-0 bottom-0 left-0 z-10 w-10"
                 style={{ background: 'linear-gradient(to right, var(--panel), transparent)' }} />
-              <button title="向左滑" className="btn absolute left-0 z-20 shadow"
+              <button title="向左滑" className="btn absolute left-[2px] z-20 shadow"
                 style={{ background: 'var(--panel-solid)', border: '1px solid var(--border)', width: 28, height: 28 }}
                 onClick={() => scrollRef.current?.scrollBy({ left: -320, behavior: 'smooth' })}>‹</button>
             </>
@@ -342,7 +355,7 @@ export function BookmarkChrome(props: { state: ChromeState; cb: ChromeCallbacks 
             <>
               <div className="pointer-events-none absolute top-0 right-0 bottom-0 z-10 w-10"
                 style={{ background: 'linear-gradient(to left, var(--panel), transparent)' }} />
-              <button title="向右滑，还有更多书签" className="btn absolute right-0 z-20 shadow"
+              <button title="向右滑，还有更多书签" className="btn absolute right-[2px] z-20 shadow"
                 style={{ background: 'var(--panel-solid)', border: '1px solid var(--border)', width: 28, height: 28 }}
                 onClick={() => scrollRef.current?.scrollBy({ left: 320, behavior: 'smooth' })}>›</button>
             </>
@@ -523,7 +536,7 @@ function ChromeLayer({ kind }: { kind: string }) {
     music: loadMusic(),
     playlistOpen: false,
     account: loadAccountCache(),
-    browserSync: emptyBrowserSync,
+    browserSync: emptyBrowserSync, pageLoading: false,
   }))
 
   useEffect(() => {
