@@ -197,6 +197,7 @@ export type Song = {
   demo?: boolean
   hue?: number
   neteaseId?: number
+  sodaCache?: boolean // 本机汽水桌面端缓存里的歌（播过的），无音频流，靠汽水客户端播放
 }
 export type MusicSource = 'qishui' | 'netease'
 export type NeteasePlaylist = { id: number; name: string; count: number; cover?: string; own: boolean }
@@ -218,6 +219,16 @@ export type MusicState = {
   neteaseSongs: Song[]
   neteaseSyncing: boolean
   neteaseError: string | null
+  // 本机汽水音乐桌面端（SMTC 正在播放 + LunaCache 缓存歌曲）
+  sodaSongs: Song[]
+  sodaNote: string
+  sodaSyncing: boolean
+  sodaNow: SodaNow | null
+}
+export type SodaNow = {
+  title: string; artist: string; playing: boolean
+  position: number; duration: number; source: string
+  lyrics: LyricLine[]; cover?: string
 }
 export type MusicAction =
   | { type: 'play'; id?: string }
@@ -234,6 +245,9 @@ export type MusicAction =
   | { type: 'notice'; notice: string | null }
   | { type: 'neteaseSync' }
   | { type: 'neteaseSelect'; playlistId: number }
+  | { type: 'sodaSync' }
+  | { type: 'sodaControl'; action: 'play' | 'pause' | 'toggle' | 'next' | 'prev' }
+  | { type: 'sodaLaunch' }
 
 export const DEMO_SONGS: Song[] = [
   { id: 'demo-1', title: '示例歌曲一', artist: '示例歌手', hue: 205, demo: true, duration: 222, lyrics: [{ startMs: 0, endMs: 30000, text: '歌词逐字唱到哪里，就亮到哪里' }] },
@@ -251,7 +265,7 @@ export const DEMO_SONGS: Song[] = [
 export const allSongs = (m: MusicState): Song[] =>
   m.source === 'netease' && m.neteaseSongs.length
     ? m.neteaseSongs
-    : [...m.imported, ...(m.demoRemoved ? [] : DEMO_SONGS)]
+    : [...m.imported, ...m.sodaSongs, ...(m.demoRemoved ? [] : DEMO_SONGS)]
 
 const MUSIC_KEY = 'hunflow-music-v2'
 export function loadMusic(): MusicState {
@@ -260,6 +274,7 @@ export function loadMusic(): MusicState {
     autoplay: true, liked: [], imported: [], demoRemoved: false, notice: null,
     neteaseLoggedIn: false, neteaseNickname: '', neteasePlaylists: [],
     neteasePlaylistId: 0, neteaseSongs: [], neteaseSyncing: false, neteaseError: null,
+    sodaSongs: [], sodaNote: '', sodaSyncing: false, sodaNow: null,
   }
   try {
     const p = JSON.parse(localStorage.getItem(MUSIC_KEY) || 'null')
@@ -277,6 +292,8 @@ export function loadMusic(): MusicState {
         neteasePlaylists: Array.isArray(p.neteasePlaylists) ? p.neteasePlaylists : [],
         neteasePlaylistId: p.neteasePlaylistId || 0,
         neteaseSongs: Array.isArray(p.neteaseSongs) ? p.neteaseSongs : [],
+        sodaSongs: Array.isArray(p.sodaSongs) ? p.sodaSongs : [],
+        sodaNote: p.sodaNote || '',
       }
     }
     // 迁移旧版偏好（自动播放/红心序号/来源）
@@ -290,7 +307,7 @@ export function loadMusic(): MusicState {
   return base
 }
 export function saveMusic(m: MusicState) {
-  const { started: _s, playing: _p, notice: _n, neteaseSyncing: _y, neteaseError: _e, ...persist } = m
+  const { started: _s, playing: _p, notice: _n, neteaseSyncing: _y, neteaseError: _e, sodaSyncing: _ss, sodaNow: _sn, ...persist } = m
   localStorage.setItem(MUSIC_KEY, JSON.stringify(persist))
 }
 
