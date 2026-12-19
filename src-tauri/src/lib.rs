@@ -528,6 +528,7 @@ struct NeteaseSync {
     playlists: Vec<NeteasePlaylist>,
     playlist_id: i64,
     songs: Vec<SharedSong>,
+    liked_ids: Vec<i64>,
 }
 
 #[derive(Serialize)]
@@ -647,6 +648,32 @@ async fn netease_playlist_songs(
     Ok(songs)
 }
 
+/// 汽水音频代理：签名流直连在 WebView2 里常被 Referer/UA 防盗链拦或
+/// 签名过期（真机《隐身刺客》时间不动）。播放前重新解析分享页，
+/// Rust 带浏览器头下载到临时文件，前端用 asset 协议播本地文件。
+#[tauri::command]
+async fn fetch_qishui_audio(share_url: String) -> Result<String, String> {
+    let song = resolve_qishui_share(share_url).await?;
+    let audio_url = song.audio_url.ok_or("分享页没有解析到音频流")?;
+    let client = reqwest::Client::builder()
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36")
+        .connect_timeout(std::time::Duration::from_secs(3))
+        .timeout(std::time::Duration::from_secs(30))
+        .build().map_err(|e| e.to_string())?;
+    let bytes = client.get(&audio_url)
+        .header("Referer", "https://qishui.douyin.com/")
+        .send().await.map_err(|e| format!("音频下载失败：{e}"))?
+        .error_for_status().map_err(|e| format!("音频下载失败：{e}"))?
+        .bytes().await.map_err(|e| format!("音频下载失败：{e}"))?;
+    if bytes.len() < 10240 {
+        return Err(format!("音频流异常（仅 {} 字节），可能被防盗链拦截", bytes.len()));
+    }
+    let name = format!("hunflow-audio-{}.m4a", song.track_id.clone().unwrap_or_else(|| song.id.clone()));
+    let path = std::env::temp_dir().join(name);
+    std::fs::write(&path, &bytes).map_err(|e| format!("音频缓存写入失败：{e}"))?;
+    Ok(path.to_string_lossy().to_string())
+}
+
 #[tauri::command]
 async fn netease_sync(app: AppHandle, playlist_id: Option<i64>) -> Result<NeteaseSync, String> {
     let cookie = netease_cookie_header(&app)?;
@@ -657,6 +684,7 @@ async fn netease_sync(app: AppHandle, playlist_id: Option<i64>) -> Result<Neteas
             playlists: vec![],
             playlist_id: 0,
             songs: vec![],
+            liked_ids: vec![],
         });
     }
     let client = netease_client()?;
@@ -670,6 +698,7 @@ async fn netease_sync(app: AppHandle, playlist_id: Option<i64>) -> Result<Neteas
             playlists: vec![],
             playlist_id: 0,
             songs: vec![],
+            liked_ids: vec![],
         });
     };
     let nickname = profile
@@ -710,12 +739,25 @@ async fn netease_sync(app: AppHandle, playlist_id: Option<i64>) -> Result<Neteas
     } else {
         vec![]
     };
+    // 「我喜欢的音乐」歌单的歌曲 id 集合：所有歌单里属于喜欢的红心点亮
+    let liked_playlist = playlists.iter()
+        .find(|p| p.own && p.name.contains("喜欢的音乐"))
+        .map(|p| p.id);
+    let mut liked_ids: Vec<i64> = vec![];
+    if let Some(lid) = liked_playlist {
+        if let Ok(detail) = netease_get(&client, &cookie, &format!("/api/v1/playlist/detail?id={lid}")).await {
+            if let Some(ids) = detail.pointer("/playlist/trackIds").and_then(|v| v.as_array()) {
+                liked_ids = ids.iter().filter_map(|t| t.get("id").and_then(|v| v.as_i64())).collect();
+            }
+        }
+    }
     Ok(NeteaseSync {
         logged_in: true,
         nickname,
         playlists,
         playlist_id: chosen,
         songs,
+        liked_ids,
     })
 }
 
@@ -752,6 +794,23 @@ fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
             text: text.clone(),
         })
         .collect()
+}
+
+/// 点红心真同步网易云喜欢状态
+#[tauri::command]
+async fn netease_like(app: AppHandle, id: i64, like: bool) -> Result<(), String> {
+    let cookie = netease_cookie_header(&app)?;
+    let csrf = cookie.split(';').map(|x| x.trim())
+        .find_map(|x| x.strip_prefix("__csrf=")).unwrap_or("").to_string();
+    let client = netease_client()?;
+    let resp = client
+        .post(format!("https://music.163.com/api/song/like?trackId={id}&like={like}&csrf_token={csrf}"))
+        .header("Cookie", &cookie)
+        .header("Referer", "https://music.163.com/")
+        .send().await.map_err(|e| format!("红心同步失败：{e}"))?;
+    let v: serde_json::Value = resp.json().await.map_err(|e| format!("红心同步失败：{e}"))?;
+    if v.get("code").and_then(|c| c.as_i64()) == Some(200) { Ok(()) }
+    else { Err(format!("红心同步失败：{}", v.get("message").and_then(|m| m.as_str()).unwrap_or("网易云拒绝"))) }
 }
 
 #[tauri::command]
@@ -1673,7 +1732,9 @@ pub fn run() {
             content_history,
             close_tab_webview,
             resolve_qishui_share,
+            fetch_qishui_audio,
             netease_sync,
+            netease_like,
             netease_song,
             account_profiles,
             read_browser_sync,
