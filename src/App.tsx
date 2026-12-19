@@ -297,7 +297,24 @@ export default function App() {
     setSettingsOpen(false)
     setPageLoading(true)
     touchPool(tabId)
-    if (inTauri) invoke('content_navigate', { tabId, url }).then(() => setNavError(null)).catch((e) => {
+    if (inTauri) invoke<string>('content_navigate', { tabId, url }).then((label) => {
+      setNavError(null)
+      // v0.2.2：池视图刚创建时停在默认矩形 (246,14,800,600)，布局
+      // effect 可能赶在创建完成前发过 bounds 并失败。导航返回后按当前
+      // 主面板矩形 force 贴合一次，网页必须占满主面板空白处。
+      const el = stageRef.current
+      if (el && label) {
+        const fit = (attempt: number) => {
+          const r = el.getBoundingClientRect()
+          invoke('webview_set_bounds', {
+            label, x: Math.round(r.x) + 1, y: Math.round(r.y) + 1,
+            width: Math.round(r.width) - 2, height: Math.round(r.height) - 1,
+            visible: true, force: true,
+          }).catch(() => { if (attempt < 4) setTimeout(() => fit(attempt + 1), 250) })
+        }
+        fit(0)
+      }
+    }).catch((e) => {
       setPageLoading(false)
       setNavError(`程序内打开失败：${e}。已停留在程序内，不会跳转外部浏览器。`)
       setTimeout(() => setNavError(null), 6000)
@@ -725,12 +742,23 @@ export default function App() {
     for (const [label, r] of Object.entries(rects)) {
       // 只同步变化的图层，切换标签不重复调用全部 bounds
       if (JSON.stringify(prev[label]) === JSON.stringify(r)) continue
-      invoke('webview_set_bounds', { label, ...r, force: false }).catch((e) => {
-        if (label === 'playlist' && r.visible) {
-          setNavError(`歌单打开失败：${e}`)
-          setTimeout(() => setNavError(null), 6000)
-        }
-      })
+      const apply = (attempt: number) => {
+        invoke('webview_set_bounds', { label, ...r, force: attempt > 0 }).catch((e) => {
+          // v0.2.2：bounds 失败不许静默吞掉。池视图创建是异步的，
+          // 赶在创建前发的 bounds 会失败；短间隔 force 重试到贴合为止
+          // （矩形已变化则放弃旧矩形，由新一轮布局负责）。
+          const cur = lastLayout.current ? JSON.parse(lastLayout.current) : {}
+          if (attempt < 4 && JSON.stringify(cur[label]) === JSON.stringify(r)) {
+            setTimeout(() => apply(attempt + 1), 250)
+            return
+          }
+          if (label === 'playlist' && r.visible) {
+            setNavError(`歌单打开失败：${e}`)
+            setTimeout(() => setNavError(null), 6000)
+          }
+        })
+      }
+      apply(0)
     }
   }, [stage, heights, rootSize, settingsOpen, active?.url, active?.id, pooledIds, bookmarkVisible, settings.musicEnabled, playlistOpen, settings.winBtnPos, settings.winBtnStyle])
 

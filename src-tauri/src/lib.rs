@@ -95,6 +95,7 @@ fn webview_set_bounds(
     // 池标签 content-<id> 也是合法图层（v0.1.8 漏了，白名单拒绝导致
     // 池标签 bounds 永远失败）
     if !CHILD_LABELS.contains(&label.as_str()) && !label.starts_with("content-") {
+        log_line(&app, &format!("bounds 拒绝：未知图层 {label}"));
         return Err(format!("未知图层：{label}"));
     }
     let key = (
@@ -104,30 +105,48 @@ fn webview_set_bounds(
         height.max(1.0).round() as u32,
         visible,
     );
-    if !force {
-        let mut applied = state.bounds_applied.lock().unwrap();
-        if applied.get(&label) == Some(&key) {
-            return Ok(());
+    // v0.2.2 根因：旧版先把 key 写进 bounds_applied 缓存、再查图层是否存在。
+    // 池标签刚 touchPool 时前端布局 effect 先发 bounds、Rust 还没创建完
+    // content-<id>，这次调用失败却被缓存；之后相同矩形全部命中缓存直接
+    // 返回 Ok，网页永远停在创建时的默认矩形 (246,14,800,600)，
+    // 真机表现为网页悬浮小页面、下面大片空白、右侧书签行露出。
+    // 修法：先确认图层存在，全部应用成功后才写缓存；任何失败都清掉
+    // 该标签缓存并落日志，下一次相同矩形必须真正重试。
+    let Some(wv) = app.get_webview(&label) else {
+        state.bounds_applied.lock().unwrap().remove(&label);
+        log_line(&app, &format!(
+            "bounds 拒绝：图层 {label} 尚不存在（矩形 {key:?} 未缓存，待创建后重试）"));
+        return Err(format!("图层 {label} 不存在，程序内视图未就绪"));
+    };
+    if !force && state.bounds_applied.lock().unwrap().get(&label) == Some(&key) {
+        return Ok(());
+    }
+    let applied = (|| -> Result<(), String> {
+        wv.set_position(Position::Logical(LogicalPosition::new(x, y)))
+            .map_err(|e| format!("图层 {label} 定位失败：{e}"))?;
+        wv.set_size(Size::Logical(LogicalSize::new(width.max(1.0), height.max(1.0))))
+            .map_err(|e| format!("图层 {label} 尺寸设置失败：{e}"))?;
+        if visible {
+            wv.show().map_err(|e| format!("图层 {label} 显示失败：{e}"))?;
+        } else {
+            wv.hide().map_err(|e| format!("图层 {label} 隐藏失败：{e}"))?;
         }
-        applied.insert(label.clone(), key);
-    } else {
-        // force：用户点击开关图层时绕过缓存直接应用。缓存与真机实际
-        // 显隐一旦不一致（show 静默失败等），不绕过就会点了没反应。
-        state.bounds_applied.lock().unwrap().insert(label.clone(), key);
+        Ok(())
+    })();
+    match applied {
+        Ok(()) => {
+            state.bounds_applied.lock().unwrap().insert(label.clone(), key);
+            if label == "content" || label.starts_with("content-") {
+                log_line(&app, &format!("bounds 已应用：{label} {key:?}"));
+            }
+            Ok(())
+        }
+        Err(e) => {
+            state.bounds_applied.lock().unwrap().remove(&label);
+            log_line(&app, &format!("bounds 应用失败（已清缓存待重试）：{e}"));
+            Err(e)
+        }
     }
-    let wv = app
-        .get_webview(&label)
-        .ok_or_else(|| format!("图层 {label} 不存在，程序内视图未就绪"))?;
-    wv.set_position(Position::Logical(LogicalPosition::new(x, y)))
-        .map_err(|e| format!("图层 {label} 定位失败：{e}"))?;
-    wv.set_size(Size::Logical(LogicalSize::new(width.max(1.0), height.max(1.0))))
-        .map_err(|e| format!("图层 {label} 尺寸设置失败：{e}"))?;
-    if visible {
-        wv.show().map_err(|e| format!("图层 {label} 显示失败：{e}"))?;
-    } else {
-        wv.hide().map_err(|e| format!("图层 {label} 隐藏失败：{e}"))?;
-    }
-    Ok(())
 }
 
 // ---------- 书签：真实读取本机 Chrome / Edge 的 Bookmarks 文件 ----------
@@ -370,7 +389,9 @@ async fn content_navigate(
         .get_webview(&label)
         .ok_or("程序内网页视图尚未就绪，请稍后再试")?;
     wv.navigate(parsed).map_err(|e| e.to_string())?;
-    let _ = wv.show();
+    // 不在这里 show：新池视图还在默认矩形 (246,14,800,600)，先显示会
+    // 以悬浮小页面闪现。前端导航返回后按主面板矩形 force bounds，
+    // 那次调用带 visible=true，贴合的同时才显示。
     Ok(label)
 }
 
