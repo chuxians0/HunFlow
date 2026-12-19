@@ -4,7 +4,8 @@ import { MusicBar, PlaylistPanel } from './MusicWidget'
 import { Favicon, hostOf } from './Favicon'
 import {
   emitTo, emptyBrowserSync, flattenBookmarks, inTauri, loadAccountCache, loadMusic, loadSettings, toUrl,
-  type BmNode, type BookmarkSource, type ChromeState, type MusicAction, type Settings,
+  containerOfEngine,
+  type BmNode, type BookmarkSource, type ChromeState, type Container, type MusicAction, type Settings,
 } from './shared'
 import './styles.css'
 
@@ -15,10 +16,10 @@ import './styles.css'
 // 主界面内嵌渲染同一套。
 
 export type ChromeCallbacks = {
-  openSmart: (url: string, title?: string) => void
-  openNew: (url: string, title?: string) => void
+  openSmart: (url: string, title?: string, container?: Container) => void
+  openNew: (url: string, title?: string, container?: Container) => void
   updateSettings: (patch: Partial<Settings>) => void
-  togglePin: () => void
+  togglePin: (pinned: boolean) => void
   openSettings: (page: string) => void
   showBookmarks: () => void
   keepBookmarks: () => void
@@ -114,7 +115,8 @@ export function SearchChrome(props: { state: ChromeState; cb: ChromeCallbacks })
   const submit = (url?: string, title?: string) => {
     const target = url || (suggestions[sel]?.url) || toUrl(value, s.engine)
     if (!target) return
-    cb.openSmart(target, title || suggestions[sel]?.title)
+    // 搜索引擎决定容器：Google 搜索进 Google 容器，Bing 进 Edge 容器
+    cb.openSmart(target, title || suggestions[sel]?.title, containerOfEngine(s.engine))
     setFocused(false)
     inputRef.current?.blur()
   }
@@ -284,7 +286,8 @@ export function BookmarkChrome(props: { state: ChromeState; cb: ChromeCallbacks 
   const openBookmark = (n: BmNode) => {
     if (!n.url) return
     setOpenFolder(null)
-    cb.openSmart(n.url, n.name)
+    // 书签 G/M 行决定容器：Google 书签进 Google 容器，Microsoft 收藏进 Edge 容器
+    cb.openSmart(n.url, n.name, source)
     cb.hideBookmarks()
   }
 
@@ -445,8 +448,10 @@ export function CornerChrome(props: { state: ChromeState; cb: ChromeCallbacks })
       }}>
       <div className="flex h-[42px] items-center justify-end gap-2 px-1">
         <button
-          title={s.bookmarkPinned ? '书签行已固定，点击取消固定' : '固定书签行（标签）'}
-          onClick={cb.togglePin}
+          title={s.bookmarkPinned ? '书签行已固定常显，点击取消固定（恢复自动隐藏）' : '固定书签行常显'}
+          aria-pressed={s.bookmarkPinned}
+          data-testid="bookmark-pin"
+          onClick={() => cb.togglePin(!s.bookmarkPinned)}
           className="btn border"
           style={s.bookmarkPinned
             ? { background: 'var(--text)', color: 'var(--panel-solid)', borderColor: 'var(--text)' }
@@ -574,10 +579,11 @@ function ChromeLayer({ kind }: { kind: string }) {
   }, [kind])
 
   const cb: ChromeCallbacks = {
-    openSmart: (url, title) => emitTo('main', 'chrome-open', { url, title }),
-    openNew: (url, title) => emitTo('main', 'chrome-open-new', { url, title }),
+    openSmart: (url, title, container) => emitTo('main', 'chrome-open', { url, title, container }),
+    openNew: (url, title, container) => emitTo('main', 'chrome-open-new', { url, title, container }),
     updateSettings: (patch) => emitTo('main', 'chrome-settings-patch', patch),
-    togglePin: () => emitTo('main', 'chrome-toggle-pin', {}),
+    // 发目标状态而非「切换」：事件万一重复到达也不会来回翻转抵消
+    togglePin: (pinned) => emitTo('main', 'chrome-toggle-pin', { pinned }),
     openSettings: (page) => emitTo('main', 'chrome-open-settings', { page }),
     showBookmarks: () => emitTo('main', 'chrome-bookmark-show', {}),
     keepBookmarks: () => emitTo('main', 'chrome-bookmark-keep', {}),

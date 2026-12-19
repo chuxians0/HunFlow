@@ -2,9 +2,16 @@ export const inTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in
 
 export type BmNode = { name: string; url?: string; children?: BmNode[] }
 export type Bookmarks = { chrome: BmNode[]; edge: BmNode[]; notes: string[] }
-export type Tab = { id: string; title: string; url: string; pinned: boolean }
 export type BookmarkSource = 'google' | 'microsoft'
-
+// 双浏览器隔离容器：google=Chrome 模式，microsoft=Edge 模式。
+// 两容器独立数据目录，登录态互不互通，标签带 G/M 标示。
+export type Container = BookmarkSource
+export type Tab = { id: string; title: string; url: string; pinned: boolean; container?: Container }
+export const containerOfEngine = (engine: Settings['engine']): Container =>
+  engine === 'bing' ? 'microsoft' : 'google'
+export const tabContainer = (t: Tab): Container => t.container === 'microsoft' ? 'microsoft' : 'google'
+export const tabWebviewLabel = (t: Tab): string =>
+  `content-${tabContainer(t) === 'microsoft' ? 'm' : 'g'}-${t.id.replace(/[^a-zA-Z0-9]/g, '')}`
 export type Settings = {
   engine: 'google' | 'bing'
   autoFetchProfile: boolean

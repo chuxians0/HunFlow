@@ -261,9 +261,31 @@ fn read_bookmarks_blocking() -> Bookmarks {
 // 保留页面状态。创建必须在主线程（同步命令里现场创建会在 Windows
 // 死锁，v0.1.0 根因），走 run_on_main_thread；创建失败回退共用视图。
 
-fn tab_webview_label(tab_id: &str) -> String {
+// ---------- 双浏览器隔离容器（v0.2.5） ----------
+// Google 模式与 Edge 模式是两个独立会话容器：各自的数据目录
+// （cookie/登录态/本地存储互不互通），同一网站可在两容器同时
+// 登录不同账号（如抖音 Chrome 模式一个号、Edge 模式另一个号）。
+// Google 容器沿用旧目录 webview-data，存量登录态不丢；
+// Edge 容器用新目录 webview-data-edge。标签 label 带容器前缀
+// content-g-<id> / content-m-<id>，共用回退视图 content（Google）
+// 与 content-edge（Edge），回退也不许串容器。
+fn norm_container(c: Option<&str>) -> &'static str {
+    match c { Some("microsoft") | Some("edge") | Some("bing") => "microsoft", _ => "google" }
+}
+fn container_data_dir(app: &AppHandle, container: &str) -> PathBuf {
+    let name = if container == "microsoft" { "webview-data-edge" } else { "webview-data" };
+    app.path().app_data_dir().map(|d| d.join(name))
+        .unwrap_or_else(|_| PathBuf::from(name))
+}
+fn container_fallback_label(container: &str) -> &'static str {
+    if container == "microsoft" { "content-edge" } else { "content" }
+}
+fn tab_webview_label(tab_id: &str, container: &str) -> String {
     let clean: String = tab_id.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-    format!("content-{clean}")
+    if container == "microsoft" { format!("content-m-{clean}") } else { format!("content-g-{clean}") }
+}
+fn label_container(label: &str) -> &'static str {
+    if label == "content-edge" || label.starts_with("content-m-") { "microsoft" } else { "google" }
 }
 
 fn content_webviews(app: &AppHandle) -> Vec<tauri::Webview> {
@@ -273,21 +295,27 @@ fn content_webviews(app: &AppHandle) -> Vec<tauri::Webview> {
         .collect()
 }
 
+/// 只取某容器的内容视图（账号/网易云 cookie 按容器读，不串读）
+fn content_webviews_in(app: &AppHandle, container: &str) -> Vec<tauri::Webview> {
+    content_webviews(app).into_iter()
+        .filter(|w| label_container(w.label()) == container)
+        .collect()
+}
+
 fn make_content_builder(
     handle: &AppHandle,
     label: &str,
     initial: WebviewUrl,
 ) -> WebviewBuilder<tauri::Wry> {
-    let data_dir = handle
-        .path()
-        .app_data_dir()
-        .map(|d| d.join("webview-data"))
-        .unwrap_or_else(|_| PathBuf::from("webview-data"));
+    // 数据目录由 label 的容器决定：content-m-*/content-edge 走
+    // Edge 容器目录，其余走 Google 容器目录（旧目录保登录态）
+    let data_dir = container_data_dir(handle, label_container(label));
     let app_nav = handle.clone();
     let app_new = handle.clone();
     let app_title = handle.clone();
     let label_nav = label.to_string();
     let label_title = label.to_string();
+    let label_new = label.to_string();
     WebviewBuilder::new(label, initial)
         .data_directory(data_dir)
         .on_navigation(move |url| match url.scheme() {
@@ -318,7 +346,10 @@ fn make_content_builder(
                     "open-url",
                     serde_json::json!({
                         "url": url.to_string(),
-                        "title": url.host_str().unwrap_or("")
+                        "title": url.host_str().unwrap_or(""),
+                        // 来源标签 label：前端据此继承容器，新窗口不串容器
+                        "label": label_new,
+                        "container": label_container(&label_new)
                     }),
                 );
             }
@@ -327,8 +358,8 @@ fn make_content_builder(
 }
 
 /// 确保某标签的 WebView 存在，返回其 label；创建失败回退共用 "content"。
-async fn ensure_tab_webview(app: &AppHandle, tab_id: &str) -> String {
-    let label = tab_webview_label(tab_id);
+async fn ensure_tab_webview(app: &AppHandle, tab_id: &str, container: &str) -> String {
+    let label = tab_webview_label(tab_id, container);
     if app.get_webview(&label).is_some() {
         return label;
     }
@@ -364,7 +395,7 @@ async fn ensure_tab_webview(app: &AppHandle, tab_id: &str) -> String {
         let _ = tx.send(ok);
     });
     if queued.is_err() {
-        return "content".to_string();
+        return container_fallback_label(container).to_string();
     }
     let ok = tauri::async_runtime::spawn_blocking(move || {
         rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or(false)
@@ -374,7 +405,8 @@ async fn ensure_tab_webview(app: &AppHandle, tab_id: &str) -> String {
     if ok && app.get_webview(&label).is_some() {
         label
     } else {
-        "content".to_string()
+        // 回退也只回退到本容器共用视图，绝不串到另一容器
+        container_fallback_label(container).to_string()
     }
 }
 
@@ -383,15 +415,17 @@ async fn content_navigate(
     app: AppHandle,
     tab_id: Option<String>,
     url: String,
+    container: Option<String>,
 ) -> Result<String, String> {
+    let container = norm_container(container.as_deref());
     // 只允许 http/https 在程序内打开；其他协议一律拒绝，不跳外部浏览器。
     let parsed: tauri::Url = url.parse().map_err(|e| format!("网址不对：{e}"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(format!("不支持的网址协议：{}", parsed.scheme()));
     }
     let label = match &tab_id {
-        Some(id) if !id.is_empty() => ensure_tab_webview(&app, id).await,
-        _ => "content".to_string(),
+        Some(id) if !id.is_empty() => ensure_tab_webview(&app, id, container).await,
+        _ => container_fallback_label(container).to_string(),
     };
     let wv = app
         .get_webview(&label)
@@ -404,13 +438,14 @@ async fn content_navigate(
 }
 
 #[tauri::command]
-fn content_history(app: AppHandle, tab_id: Option<String>, action: String) {
+fn content_history(app: AppHandle, tab_id: Option<String>, action: String, container: Option<String>) {
+    let container = norm_container(container.as_deref());
     let label = tab_id
         .as_deref()
         .filter(|id| !id.is_empty())
-        .map(tab_webview_label)
+        .map(|id| tab_webview_label(id, container))
         .filter(|l| app.get_webview(l).is_some())
-        .unwrap_or_else(|| "content".to_string());
+        .unwrap_or_else(|| container_fallback_label(container).to_string());
     if let Some(wv) = app.get_webview(&label) {
         let script = match action.as_str() {
             "back" => "history.back()",
@@ -423,10 +458,14 @@ fn content_history(app: AppHandle, tab_id: Option<String>, action: String) {
 }
 
 #[tauri::command]
-fn close_tab_webview(app: AppHandle, tab_id: String) {
-    let label = tab_webview_label(&tab_id);
-    if let Some(wv) = app.get_webview(&label) {
-        let _ = wv.close();
+fn close_tab_webview(app: AppHandle, tab_id: String, container: Option<String>) {
+    // 两容器同 id 标签都关（前端一般带容器，这里兜底全关防泄漏）
+    let _ = container;
+    for c in ["google", "microsoft"] {
+        let label = tab_webview_label(&tab_id, c);
+        if let Some(wv) = app.get_webview(&label) {
+            let _ = wv.close();
+        }
     }
 }
 
@@ -684,7 +723,8 @@ fn netease_cookie_header(app: &AppHandle) -> Result<String, String> {
     let url: tauri::Url = "https://music.163.com/".parse().unwrap();
     let mut seen = std::collections::HashSet::new();
     let mut parts = vec![];
-    for wv in content_webviews(app).into_iter().take(1) {
+    // 网易云登录在 Google 容器（旧目录），只读该容器
+    for wv in content_webviews_in(app, "google") {
         if let Ok(cookies) = wv.cookies_for_url(url.clone()) {
             for c in cookies {
                 if seen.insert(c.name().to_string()) {
@@ -1445,14 +1485,14 @@ struct AccountProfiles {
     microsoft: AccountProfile,
 }
 
-fn cookie_header_for(app: &AppHandle, urls: &[&str]) -> String {
+fn cookie_header_for(app: &AppHandle, urls: &[&str], container: &str) -> String {
     // v0.2.3：旧版只读任意一个池视图（HashMap 顺序不定）。池视图共用
     // 数据目录，但单个视图 cookies_for_url 可能返回空（视图刚创建/
     // 尚未导航），真机已登录却检测不到。合并全部内容视图的 cookie，
     // 按名字去重；只记录名字不记录值。
     let mut seen = std::collections::HashSet::new();
     let mut parts = vec![];
-    for wv in content_webviews(app) {
+    for wv in content_webviews_in(app, container) {
         for u in urls {
             let Ok(url) = u.parse::<tauri::Url>() else { continue };
             if let Ok(cookies) = wv.cookies_for_url(url) {
@@ -1762,6 +1802,7 @@ async fn google_profile_once(app: &AppHandle) -> AccountProfile {
             "https://accounts.google.com/",
             "https://www.google.com/",
         ],
+        "google",
     );
     let has_login_cookie = cookie.contains("SID=")
         || cookie.contains("__Secure-1PSID=")
@@ -1899,6 +1940,7 @@ async fn microsoft_profile_once(app: &AppHandle) -> AccountProfile {
             "https://login.microsoftonline.com/",
             "https://www.microsoft.com/",
         ],
+        "microsoft",
     );
     let has_auth = ["ESTSAUTH", "ESTSAUTHPERSISTENT", "MSPAuth", "RPSSecAuth"]
         .iter()
@@ -2041,11 +2083,9 @@ fn collect_cache_dirs(root: &PathBuf, depth: usize, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn webview_data_dir(app: &AppHandle) -> PathBuf {
-    app.path()
-        .app_data_dir()
-        .map(|d| d.join("webview-data"))
-        .unwrap_or_else(|_| PathBuf::from("webview-data"))
+fn webview_data_dirs(app: &AppHandle) -> Vec<PathBuf> {
+    // 双容器缓存都清：Google 容器 webview-data + Edge 容器 webview-data-edge
+    vec![container_data_dir(app, "google"), container_data_dir(app, "microsoft")]
 }
 
 #[derive(Serialize)]
@@ -2059,15 +2099,15 @@ struct CacheInfo {
 #[tauri::command]
 async fn cache_info(app: AppHandle) -> CacheInfo {
     // 递归扫缓存目录可能很慢，挪阻塞线程池
-    let root = webview_data_dir(&app);
-    tauri::async_runtime::spawn_blocking(move || cache_info_blocking(root))
+    let roots = webview_data_dirs(&app);
+    tauri::async_runtime::spawn_blocking(move || cache_info_blocking(roots))
         .await
         .unwrap_or(CacheInfo { cache_bytes: 0, threshold_bytes: 1024 * 1024 * 1024, over_threshold: false })
 }
 
-fn cache_info_blocking(root: PathBuf) -> CacheInfo {
+fn cache_info_blocking(roots: Vec<PathBuf>) -> CacheInfo {
     let mut dirs = vec![];
-    collect_cache_dirs(&root, 0, &mut dirs);
+    for root in &roots { collect_cache_dirs(root, 0, &mut dirs); }
     let cache_bytes: u64 = dirs.iter().map(|d| dir_size(d)).sum();
     let threshold_bytes: u64 = 1024 * 1024 * 1024; // 1GB
     CacheInfo {
@@ -2087,15 +2127,15 @@ struct ClearCacheResult {
 
 #[tauri::command]
 async fn clear_cache(app: AppHandle) -> ClearCacheResult {
-    let root = webview_data_dir(&app);
-    tauri::async_runtime::spawn_blocking(move || clear_cache_blocking(root))
+    let roots = webview_data_dirs(&app);
+    tauri::async_runtime::spawn_blocking(move || clear_cache_blocking(roots))
         .await
         .unwrap_or(ClearCacheResult { freed_bytes: 0, remaining_bytes: 0, skipped: 0 })
 }
 
-fn clear_cache_blocking(root: PathBuf) -> ClearCacheResult {
+fn clear_cache_blocking(roots: Vec<PathBuf>) -> ClearCacheResult {
     let mut dirs = vec![];
-    collect_cache_dirs(&root, 0, &mut dirs);
+    for root in &roots { collect_cache_dirs(root, 0, &mut dirs); }
     let before: u64 = dirs.iter().map(|d| dir_size(d)).sum();
     let mut skipped = 0usize;
     for dir in &dirs {
@@ -2169,20 +2209,22 @@ pub fn run() {
             // 所有入口（书签、搜索、设置链接、音乐登录、页面内
             // target=_blank / window.open）都只 navigate 它或转程序内
             // 新标签，绝不跳 Chrome / Edge。登录态存在独立数据目录。
-            let content_builder = make_content_builder(
-                &handle,
-                "content",
-                WebviewUrl::External("about:blank".parse().unwrap()),
-            );
-            match main.add_child(
-                content_builder,
-                LogicalPosition::new(246.0, 14.0),
-                LogicalSize::new(800.0, 600.0),
-            ) {
-                Ok(wv) => {
-                    let _ = wv.hide();
+            // 双容器共用回退视图各一个：content=Google 容器（旧目录），
+            // content-edge=Edge 容器（新目录），登录态互不互通
+            for label in ["content", "content-edge"] {
+                let builder = make_content_builder(
+                    &handle,
+                    label,
+                    WebviewUrl::External("about:blank".parse().unwrap()),
+                );
+                match main.add_child(
+                    builder,
+                    LogicalPosition::new(246.0, 14.0),
+                    LogicalSize::new(800.0, 600.0),
+                ) {
+                    Ok(wv) => { let _ = wv.hide(); }
+                    Err(e) => eprintln!("预创建程序内网页视图 {label} 失败：{e}"),
                 }
-                Err(e) => eprintln!("预创建程序内网页视图失败：{e}"),
             }
 
             // 2) 浮层子 WebView 图层：搜索 / 书签 / 右上角 / 音乐。
@@ -2193,6 +2235,10 @@ pub fn run() {
             // 图层按默认窗口 1440x900 布局直接显示，不等主界面 invoke：
             // 主界面挂载后会按真实尺寸纠正。初始隐藏等定位是 v0.1.8
             // 图层迟迟不出现的一环，启动任务再忙顶部/底部也先有。
+            log_line(&handle, &format!(
+                "双容器隔离：Google 容器目录 {} / Edge 容器目录 {}",
+                container_data_dir(&handle, "google").display(),
+                container_data_dir(&handle, "microsoft").display()));
             log_line(&handle, "setup 开始：预创建网页层与浮层图层");
             let layer_rects: [(&str, f64, f64, f64, f64, bool); 5] = [
                 ("search", 276.0, 0.0, 888.0, 42.0, true),
@@ -2311,6 +2357,19 @@ mod snss_tests {
         assert_eq!(tabs[0].title, "抖音精选电脑版");
         assert_eq!(tabs[1].title, "组件 | Element Plus");
         assert_eq!(tabs[2].title, "cn.vuejs.org");
+    }
+
+    #[test]
+    fn container_labels_and_dirs_are_isolated() {
+        assert_eq!(tab_webview_label("abc123", "google"), "content-g-abc123");
+        assert_eq!(tab_webview_label("abc123", "microsoft"), "content-m-abc123");
+        assert_eq!(label_container("content"), "google");
+        assert_eq!(label_container("content-edge"), "microsoft");
+        assert_eq!(label_container("content-g-x"), "google");
+        assert_eq!(label_container("content-m-x"), "microsoft");
+        assert_eq!(norm_container(Some("bing")), "microsoft");
+        assert_eq!(norm_container(None), "google");
+        assert_ne!(container_fallback_label("google"), container_fallback_label("microsoft"));
     }
 
     #[test]

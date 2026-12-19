@@ -4,6 +4,11 @@ JetBrains New UI 岛屿风格的极简标签页软件：灰底 + 白色/浅灰�
 
 © 2026 混屿工作室 · chuxians。个人开源项目，完全免费；收费卖本工具的一律是骗子，请只从本仓库下载。
 
+## v0.2.5（双浏览器隔离 + 书签固定按钮修复）
+
+- 双浏览器隔离模式：Google 模式与 Edge 模式两个独立会话容器（数据目录 `webview-data` / `webview-data-edge`），cookie 与登录态互不互通，同一网站可同时登录不同账号。Google 搜索/书签打开进 Google 容器（标签蓝色 G 标），Bing 搜索/Microsoft 收藏进 Edge 容器（标签天蓝 M 标）；页面内新窗口继承来源容器；同网址不同容器不合并；Google 头像只读 Google 容器、Microsoft 头像只读 Edge 容器、网易云只读 Google 容器；缓存清理覆盖两容器。Google 容器沿用旧目录，存量登录态不丢。
+- 右上角书签固定按钮点击没用：改发目标状态幂等设置、固定强制常显（不受旧隐藏设置影响）、`aria-pressed` 与图标状态加强，固定/取消落启动日志。
+
 ## v0.2.4（Google 头像解析 + 图层看门狗优化）
 
 - Google 已登录右上角仍未登录（真机日志定位）：ListAccounts 旧版用 GET 被返回 HTTP 400，Chromium 实际发 POST（Origin + 表单类型），已改 POST；myaccount HTTP 200 但页面含 `ServiceLogin` 字样被误判登录失效，已只以最终地址跳登录页为准；邮箱 `@` 在 WIZ 数据块里写成 `\u0040` 旧版解不出，已通用解码 `\uXXXX`/`\xXX`，并多模式提取（aria-label 名字、JSON 字段、邮箱邻近字符串、lh3 头像优先 `/a/` 路径），解析结果落启动日志（只记是否提取到）。

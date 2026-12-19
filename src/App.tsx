@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  APP_VERSION, allSongs, emitTo, inTauri, invoke, loadAccountCache, loadMusic, loadSettings,
+  APP_VERSION, allSongs, containerOfEngine, emitTo, inTauri, invoke, loadAccountCache, loadMusic, loadSettings,
+  tabContainer, tabWebviewLabel,
   resolveQishuiShare, saveAccountCache, saveMusic, saveSettings,
   emptyBrowserSync,
   type AccountProfile, type AccountState, type Bookmarks, type BrowserSyncState,
-  type ChromeState,
+  type ChromeState, type Container,
   type MusicAction, type MusicState, type Settings, type Song, type Tab,
 } from './shared'
 import { Favicon, hostOf } from './Favicon'
@@ -28,7 +29,13 @@ const invokeTimeout = async <T,>(cmd: string, args: Record<string, unknown> | un
     ])
   } finally { if (timer) clearTimeout(timer) }
 }
-const blankTab = (): Tab => ({ id: uid(), title: '新标签页', url: '', pinned: false })
+// content-g-<id>/content-m-<id> -> 标签 id（id 本身无连字符）
+const tabIdFromLabel = (label?: string): string | null => {
+  const m = label?.match(/^content-[gm]-(.+)$/)
+  return m ? m[1] : null
+}
+const blankTab = (container: Container = 'google'): Tab =>
+  ({ id: uid(), title: '新标签页', url: '', pinned: false, container })
 
 export default function App() {
   const [settings, setSettings] = useState<Settings>(() => {
@@ -43,6 +50,13 @@ export default function App() {
     return s
   })
   const [tabs, setTabs] = useState<Tab[]>(() => {
+    if (new URLSearchParams(location.search).has('seed-containers')) {
+      return [
+        { id: 'seedg1', title: '抖音（账号一）', url: 'https://www.douyin.com/', pinned: false, container: 'google' },
+        { id: 'seedm1', title: '抖音（账号二）', url: 'https://www.douyin.com/', pinned: false, container: 'microsoft' },
+        blankTab('microsoft'),
+      ]
+    }
     const s = loadSettings()
     if (s.restoreTabs) {
       try {
@@ -52,11 +66,12 @@ export default function App() {
           const seen = new Set<string>()
           const merged = saved.filter((t) => {
             if (!t.url) return true
-            const key = t.url.replace(/\/$/, '')
+            // 同网址不同容器是两个独立登录标签，都保留
+            const key = `${tabContainer(t)}|${t.url.replace(/\/$/, '')}`
             if (seen.has(key)) return false
             seen.add(key)
             return true
-          })
+          }).map((t) => ({ ...t, container: tabContainer(t) }))
           return merged.length ? merged : [blankTab()]
         }
       } catch { /* ignore */ }
@@ -178,7 +193,7 @@ export default function App() {
       setCacheBanner(false)
       setNavError(`已清理缓存，释放 ${fmtBytes(r.freedBytes)}${r.skipped ? `，${r.skipped} 个占用文件跳过` : ''}。登录状态、书签、歌单、设置未动。`)
       setTimeout(() => setNavError(null), 6000)
-      if (reloadPage) { setPageLoading(true); invoke('content_history', { tabId: activeIdRef.current, action: 'reload' }).catch(() => {}) }
+      if (reloadPage) { setPageLoading(true); invoke('content_history', { tabId: activeIdRef.current, action: 'reload', container: tabContainer(tabsRef.current.find((t) => t.id === activeIdRef.current) || blankTab()) }).catch(() => {}) }
     } catch (e) {
       setNavError(`清理缓存失败：${e}`)
       setTimeout(() => setNavError(null), 6000)
@@ -232,6 +247,7 @@ export default function App() {
   }, [])
   const keepBookmarks = useCallback(() => {
     if (bmTimer.current) clearTimeout(bmTimer.current)
+    setBmOpen(true)
   }, [])
   const hideBookmarksNow = useCallback(() => {
     if (bmTimer.current) clearTimeout(bmTimer.current)
@@ -306,14 +322,18 @@ export default function App() {
       setBookmarks({ chrome: [], edge: [], notes: [`读取书签失败：${e}`] }))
   }, [])
 
-  const navigate = useCallback((tabId: string, url: string, title?: string) => {
+  const navigate = useCallback((tabId: string, url: string, title?: string, container?: Container) => {
+    // 空白标签首次导航时定容器（搜索/书签来源决定）；已有网址的标签
+    // 容器固定不变，切换搜索引擎不串改已打开标签的登录容器
+    const tab0 = tabsRef.current.find((t) => t.id === tabId)
+    const cont: Container = tab0 && !tab0.url && container ? container : tab0 ? tabContainer(tab0) : container || 'google'
     // 高亮先行：先切标签再后台导航，不等页面加载
-    setTabs((ts) => ts.map((t) => (t.id === tabId ? { ...t, url, title: title || hostOf(url) } : t)))
+    setTabs((ts) => ts.map((t) => (t.id === tabId ? { ...t, url, title: title || hostOf(url), container: cont } : t)))
     setActiveId(tabId)
     setSettingsOpen(false)
     setPageLoading(true)
     touchPool(tabId)
-    if (inTauri) invoke<string>('content_navigate', { tabId, url }).then((label) => {
+    if (inTauri) invoke<string>('content_navigate', { tabId, url, container: cont }).then((label) => {
       setNavError(null)
       // v0.2.2：池视图刚创建时停在默认矩形 (246,14,800,600)，布局
       // effect 可能赶在创建完成前发过 bounds 并失败。导航返回后按当前
@@ -345,11 +365,13 @@ export default function App() {
   const normUrl = (url: string) => url.trim().replace(/\/$/, '')
   // 同网址已打开则切换过去，不重复开（书签/搜索/页面新窗口都适用）。
   // 返回 true 表示已处理。连点/重复事件在 1 秒内同网址直接吞掉。
-  const openExisting = useCallback((url: string): boolean => {
-    const key = normUrl(url)
+  const openExisting = useCallback((url: string, container?: Container): boolean => {
+    const cont: Container = container || containerOfEngine(settingsRef.current.engine)
+    const key = `${cont}|${normUrl(url)}`
     const now = Date.now()
     if (lastOpenRef.current.url === key && now - lastOpenRef.current.at < 1000) return true
-    const existing = tabsRef.current.find((t) => t.url && normUrl(t.url) === key)
+    // 同网址只在同容器内合并；另一容器的同站标签是独立登录，不合并
+    const existing = tabsRef.current.find((t) => t.url && normUrl(t.url) === normUrl(url) && tabContainer(t) === cont)
     if (existing) {
       lastOpenRef.current = { url: key, at: now }
       setActiveId(existing.id)
@@ -366,22 +388,24 @@ export default function App() {
     return false
   }, [navigate, touchPool])
 
-  const openInNewTab = useCallback((url: string, title?: string) => {
-    if (openExisting(url)) return
-    const t = blankTab()
+  const openInNewTab = useCallback((url: string, title?: string, container?: Container) => {
+    const cont: Container = container || containerOfEngine(settingsRef.current.engine)
+    if (openExisting(url, cont)) return
+    const t = blankTab(cont)
     setTabs((ts) => [...ts, t])
-    setTimeout(() => navigate(t.id, url, title), 0)
+    setTimeout(() => navigate(t.id, url, title, cont), 0)
   }, [navigate, openExisting])
 
   // 点书签/搜索：同网址已开只切换；当前空白标签复用；否则新开一个
-  const openSmart = useCallback((url: string, title?: string) => {
-    if (openExisting(url)) return
+  const openSmart = useCallback((url: string, title?: string, container?: Container) => {
+    const cont: Container = container || containerOfEngine(settingsRef.current.engine)
+    if (openExisting(url, cont)) return
     const cur = tabsRef.current.find((t) => t.id === activeIdRef.current)
-    if (cur && !cur.url) navigate(cur.id, url, title)
+    if (cur && !cur.url) navigate(cur.id, url, title, cont)
     else {
-      const t = blankTab()
+      const t = blankTab(cont)
       setTabs((ts) => [...ts, t])
-      setTimeout(() => navigate(t.id, url, title), 0)
+      setTimeout(() => navigate(t.id, url, title, cont), 0)
     }
   }, [navigate, openExisting])
 
@@ -394,19 +418,22 @@ export default function App() {
       return u.hostname + u.pathname.replace(/\/$/, '') + (track ? `?track_id=${track}` : '')
     } catch { return url }
   }
-  const openUnique = useCallback((url: string, title?: string) => {
+  const openUnique = useCallback((url: string, title?: string, container?: Container) => {
+    // 登录页按归属定容器：Google 登录进 Google 容器，Microsoft 进 Edge 容器
+    const cont: Container = container ||
+      (/microsoftonline\.com|account\.microsoft\.com|login\.live\.com/.test(url) ? 'microsoft' : 'google')
     const key = uniqueKey(url)
-    const existing = tabsRef.current.find((t) => t.url && uniqueKey(t.url) === key)
+    const existing = tabsRef.current.find((t) => t.url && uniqueKey(t.url) === key && tabContainer(t) === cont)
     if (existing) {
       setActiveId(existing.id)
       setSettingsOpen(false)
-      if (existing.url !== url) navigate(existing.id, url, title)
+      if (existing.url !== url) navigate(existing.id, url, title, cont)
       else if (poolRef.current.has(existing.id)) { touchPool(existing.id); setPageLoading(false) }
-      else navigate(existing.id, url, title)
+      else navigate(existing.id, url, title, cont)
       return
     }
-    if (!active?.url) navigate(active.id, url, title)
-    else openInNewTab(url, title)
+    if (active && !active.url) navigate(active.id, url, title, cont)
+    else openInNewTab(url, title, cont)
   }, [active, navigate, openInNewTab, touchPool])
 
   const switchTab = useCallback((t: Tab) => {
@@ -664,9 +691,11 @@ export default function App() {
   }, [])
 
   // 搜索建议下拉打开时藏起书签带，避免两层浮层互相遮挡
-  const bookmarkVisible = !settingsOpen && heights.search <= 42 && settings.bookmarkRows !== 'hidden' &&
-    (settings.bookmarkPinned || settings.bookmarkMode === 'always' ||
-      (settings.bookmarkMode === 'auto' && (bmOpen || isBlank)))
+  const bookmarkVisible = !settingsOpen && heights.search <= 42 &&
+    (settings.bookmarkPinned ||
+      (settings.bookmarkRows !== 'hidden' &&
+        (settings.bookmarkMode === 'always' ||
+          (settings.bookmarkMode === 'auto' && (bmOpen || isBlank)))))
 
   const chromeState: ChromeState = useMemo(() => ({
     settings,
@@ -715,16 +744,24 @@ export default function App() {
       : 300
     const searchW = Math.min(888, Math.max(420, rootSize.w - cornerW - 180))
     const rects: Record<string, { x: number; y: number; width: number; height: number; visible: boolean }> = {
+      // 双容器共用回退视图各一个，活动标签在池里时都隐藏
       content: {
-        // 共用回退视图：活动标签在池里时隐藏
         x: stage.x + 1, y: stage.y + 1, width: stage.w - 2, height: stage.h - 1,
-        visible: !settingsOpen && !!active?.url && !pooledIds.includes(active.id),
+        visible: !settingsOpen && !!active?.url && tabContainer(active) === 'google' && !pooledIds.includes(active.id),
       },
-      // 池里每个标签一个 WebView，只显示活动的，切换只切显隐
-      ...Object.fromEntries(pooledIds.map((id) => [`content-${id.replace(/[^a-zA-Z0-9]/g, '')}`, {
+      'content-edge': {
         x: stage.x + 1, y: stage.y + 1, width: stage.w - 2, height: stage.h - 1,
-        visible: !settingsOpen && active?.id === id,
-      }])),
+        visible: !settingsOpen && !!active?.url && tabContainer(active) === 'microsoft' && !pooledIds.includes(active.id),
+      },
+      // 池里每个标签一个 WebView（label 带容器前缀），只显示活动的
+      ...Object.fromEntries(pooledIds.flatMap((id) => {
+        const t = tabsRef.current.find((x) => x.id === id)
+        if (!t) return []
+        return [[tabWebviewLabel(t), {
+          x: stage.x + 1, y: stage.y + 1, width: stage.w - 2, height: stage.h - 1,
+          visible: !settingsOpen && active?.id === id,
+        }]]
+      })),
       search: {
         x: Math.round((rootSize.w - searchW) / 2), y: 0,
         width: searchW, height: heights.search, visible: true,
@@ -861,7 +898,7 @@ export default function App() {
     ;(async () => {
       const { listen } = await import('@tauri-apps/api/event')
       reg(await listen<{ url: string; label?: string }>('content-url', (e) => {
-        const tid = e.payload.label?.startsWith('content-') ? e.payload.label.slice(8) : activeIdRef.current
+        const tid = tabIdFromLabel(e.payload.label) || activeIdRef.current
         setTabs((ts) => ts.map((t) => (t.id === tid ? { ...t, url: e.payload.url } : t)))
         if (/music\.163\.com/.test(e.payload.url)) {
           // 登录后回到网易云页，自动同步真实歌单
@@ -873,15 +910,16 @@ export default function App() {
         }
       }))
       reg(await listen<{ title: string; label?: string }>('content-title', (e) => {
-        const tid = e.payload.label?.startsWith('content-') ? e.payload.label.slice(8) : activeIdRef.current
+        const tid = tabIdFromLabel(e.payload.label) || activeIdRef.current
         if (tid === activeIdRef.current) setPageLoading(false)
         setTabs((ts) => ts.map((t) => (t.id === tid && t.url ? { ...t, title: e.payload.title } : t)))
       }))
-      reg(await listen<{ url: string; title?: string }>('open-url', (e) => {
-        // 登录类弹窗只开一个，其余链接新开标签
+      reg(await listen<{ url: string; title?: string; container?: Container }>('open-url', (e) => {
+        // 页面内新窗口继承来源标签容器，不串容器；登录类弹窗只开一个
+        const cont = e.payload.container
         if (/accounts\.google\.com|login\.microsoftonline\.com|music\.163\.com|music\.douyin\.com/.test(e.payload.url)) {
-          openUnique(e.payload.url, e.payload.title)
-        } else openInNewTab(e.payload.url, e.payload.title)
+          openUnique(e.payload.url, e.payload.title, cont)
+        } else openInNewTab(e.payload.url, e.payload.title, cont)
       }))
       reg(await listen<{ kind?: string }>('chrome-ready', (e) => {
         if (e.payload?.kind) {
@@ -893,15 +931,18 @@ export default function App() {
         }
         broadcast(true)
       }))
-      reg(await listen<{ url: string; title?: string }>('chrome-open', (e) => openSmart(e.payload.url, e.payload.title)))
-      reg(await listen<{ url: string; title?: string }>('chrome-open-new', (e) => openUnique(e.payload.url, e.payload.title)))
+      reg(await listen<{ url: string; title?: string; container?: Container }>('chrome-open', (e) => openSmart(e.payload.url, e.payload.title, e.payload.container)))
+      reg(await listen<{ url: string; title?: string; container?: Container }>('chrome-open-new', (e) => openUnique(e.payload.url, e.payload.title, e.payload.container)))
       reg(await listen<MusicAction>('chrome-music', (e) => { musicAct(e.payload) }))
       reg(await listen('chrome-playlist-toggle', () => togglePlaylist()))
       reg(await listen('chrome-playlist-close', () => setPlaylistOpen(false)))
       reg(await listen<Partial<Settings>>('chrome-settings-patch', (e) => update(e.payload)))
-      reg(await listen('chrome-toggle-pin', () => {
-        update({ bookmarkPinned: !settings.bookmarkPinned })
-        if (!settings.bookmarkPinned) keepBookmarks()
+      reg(await listen<{ pinned?: boolean }>('chrome-toggle-pin', (e) => {
+        // 目标状态幂等设置：重复事件不会来回翻转抵消（点击没用根因之一）
+        const pinned = typeof e.payload?.pinned === 'boolean' ? e.payload.pinned : !settingsRef.current.bookmarkPinned
+        logBoot(`书签固定按钮：pinned=${pinned}`)
+        update({ bookmarkPinned: pinned })
+        if (pinned) keepBookmarks()
         else hideBookmarksNow()
       }))
       reg(await listen<{ page: string }>('chrome-open-settings', (e) => {
@@ -916,7 +957,7 @@ export default function App() {
         if (settings.bookmarkMode === 'auto' && !settings.bookmarkPinned && active?.url) hideBookmarksNow()
       }))
       reg(await listen<{ action: string }>('chrome-history', (e) => {
-        invoke('content_history', { tabId: activeIdRef.current, action: e.payload.action }).catch(() => {})
+        invoke('content_history', { tabId: activeIdRef.current, action: e.payload.action, container: tabContainer(tabsRef.current.find((t) => t.id === activeIdRef.current) || blankTab()) }).catch(() => {})
       }))
       reg(await listen('chrome-clear-cache-reload', () => { clearCache(true) }))
       reg(await listen<{ action: 'min' | 'max' | 'close' }>('chrome-win', (e) => winAction(e.payload.action)))
@@ -953,7 +994,7 @@ export default function App() {
       if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'b') { e.preventDefault(); setBmOpen((v) => !v) }
       if (e.ctrlKey && e.key.toLowerCase() === 't') {
         e.preventDefault()
-        const t = blankTab()
+        const t = blankTab(containerOfEngine(settingsRef.current.engine))
         setTabs((ts) => [...ts, t]); setActiveId(t.id); setSettingsOpen(false)
       }
       if (e.ctrlKey && e.key === 'Tab') {
@@ -970,9 +1011,9 @@ export default function App() {
     openSmart,
     openNew: openUnique,
     updateSettings: update,
-    togglePin: () => {
-      update({ bookmarkPinned: !settings.bookmarkPinned })
-      if (!settings.bookmarkPinned) keepBookmarks()
+    togglePin: (pinned: boolean) => {
+      update({ bookmarkPinned: pinned })
+      if (pinned) keepBookmarks()
       else hideBookmarksNow()
     },
     openSettings: (page) => { setSettingsPage(page); setSettingsOpen(true) },
@@ -983,7 +1024,7 @@ export default function App() {
     },
     history: (action) => {
       setPageLoading(action !== 'stop')
-      if (inTauri) invoke('content_history', { tabId: activeIdRef.current, action }).catch(() => setPageLoading(false))
+      if (inTauri) invoke('content_history', { tabId: activeIdRef.current, action, container: active ? tabContainer(active) : 'google' }).catch(() => setPageLoading(false))
     },
     clearCacheReload: () => { clearCache(true) },
     winAction,
@@ -1018,7 +1059,7 @@ export default function App() {
   )
 
   const newTab = () => {
-    const t = blankTab()
+    const t = blankTab(containerOfEngine(settings.engine))
     setTabs((ts) => [...ts, t]); setActiveId(t.id); setSettingsOpen(false)
   }
   const dragWindow = async (e: React.MouseEvent) => {
@@ -1032,7 +1073,7 @@ export default function App() {
   const tabRow = (t: Tab) => (
     <div
       key={t.id}
-      title={t.title}
+      title={`${t.title}（${tabContainer(t) === 'microsoft' ? 'Edge' : 'Google'} 模式）`}
       onClick={() => switchTab(t)}
       className={`tab-row group flex min-h-[42px] items-center gap-2.5 rounded-lg py-1 pr-1 pl-2.5 text-[13.5px] ${t.id === activeId && !settingsOpen ? 'active font-semibold' : ''}`}
       style={t.id === activeId && !settingsOpen
@@ -1046,6 +1087,12 @@ export default function App() {
         {t.url ? <Favicon url={t.url} size={16} /> : <span className="text-[11px] font-bold">＋</span>}
       </span>
       {sidebarExpanded && <span className="min-w-0 flex-1 truncate">{t.title}</span>}
+      <span title={tabContainer(t) === 'microsoft' ? 'Edge 模式（独立登录容器）' : 'Google 模式（独立登录容器）'}
+        className="flex size-[16px] shrink-0 items-center justify-center rounded-full text-[9px] font-extrabold"
+        style={{
+          background: tabContainer(t) === 'microsoft' ? '#00a4ef' : '#4285f4',
+          color: '#fff',
+        }}>{tabContainer(t) === 'microsoft' ? 'M' : 'G'}</span>
       {sidebarExpanded && (
         <span className="tab-actions flex shrink-0 items-center">
           <button title={t.pinned ? '取消固定' : '固定'} className="btn"
@@ -1173,7 +1220,7 @@ export default function App() {
                       </p>
                     )}
                     {hist.map((h, i) => (
-                      <div key={i} title={`${h.title}\n${h.url}`} onClick={() => openSmart(h.url, h.title)}
+                      <div key={i} title={`${h.title}\n${h.url}`} onClick={() => openSmart(h.url, h.title, h.source === 'edge' ? 'microsoft' : 'google')}
                         className="flex min-h-[34px] cursor-pointer items-center gap-2 rounded-lg px-2 py-1 text-[12.5px]"
                         style={{ color: 'var(--text-2)' }}
                         onMouseEnter={(e) => { e.currentTarget.style.background = 'var(--hover)' }}
@@ -1408,6 +1455,9 @@ function SettingsPage(props: {
         {page === '通用' && <>
           <Card title="搜索引擎" desc="在顶部搜索框输入关键词时用哪个搜索。也可以直接点搜索框右边的 Google / Bing 切换。">
             <div className="py-3"><Seg value={s.engine} onChange={(v) => update({ engine: v })} options={[['google', 'Google（Chrome）'], ['bing', 'Bing（Edge）']]} /></div>
+          </Card>
+          <Card title="双浏览器隔离模式" desc="Google 模式与 Edge 模式是两个独立登录容器，数据目录分开，cookie 与登录态互不互通：同一网站可以在两个模式里同时登录不同账号（例如抖音 Google 模式一个号、Edge 模式另一个号）。选 Google 搜索或点 Google 书签，新标签进 Google 容器（标签带蓝色 G 标）；选 Bing 搜索或点 Microsoft 收藏，新标签进 Edge 容器（标签带天蓝 M 标）。已打开标签的容器固定，切换搜索引擎不会改它。Google 头像只读 Google 容器，Microsoft 头像只读 Edge 容器。">
+            <div />
           </Card>
           <Card title="账号头像与名字" desc="登录 Google 或 Microsoft 后自动获取头像和名字，显示在右上角。检测不到登录时如实显示未登录。">
             <Row title="自动获取头像与名字" desc="账号改名或换头像后，这里跟着更新（待验证）"><Switch on={s.autoFetchProfile} onChange={(v) => update({ autoFetchProfile: v })} /></Row>
