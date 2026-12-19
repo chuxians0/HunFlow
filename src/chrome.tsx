@@ -150,9 +150,9 @@ export function SearchChrome(props: { state: ChromeState; cb: ChromeCallbacks })
             <Icon d="M20 12a8 8 0 1 1-2.34-5.66M20 3v4h-4" />
           </button>
         </div>
-        <div className="flex h-8 min-w-0 flex-1 items-center gap-1 rounded-lg border pr-1 pl-0.5 shadow-sm"
+        <div className="flex h-8 min-w-0 flex-1 items-center gap-1 overflow-hidden rounded-lg border pr-[3px] pl-0.5 shadow-sm"
           style={{ background: 'var(--panel-solid)', borderColor: 'var(--border-strong)' }}>
-          <button title="搜索" className="btn" style={{ color: 'var(--muted)' }} onClick={() => submit()}>
+          <button title="搜索" className="btn" style={{ color: 'var(--muted)', width: 28, height: 26 }} onClick={() => submit()}>
             <Icon circle d="m20 20-3.8-3.8" />
           </button>
           <input
@@ -171,10 +171,10 @@ export function SearchChrome(props: { state: ChromeState; cb: ChromeCallbacks })
             className="mono min-w-0 flex-1 bg-transparent text-[13.5px] outline-none"
             style={{ color: 'var(--text)' }}
           />
-          <span className="flex shrink-0 gap-[2px] rounded-md p-[2px]" style={{ background: 'var(--bg)' }}>
+          <span className="flex h-[26px] shrink-0 items-center gap-[2px] rounded-[7px] p-[2px]" style={{ background: 'var(--bg)' }}>
             {([['google', 'Google'], ['bing', 'Bing']] as const).map(([k, label]) => (
               <button key={k} onClick={() => cb.updateSettings({ engine: k })}
-                className="flex h-7 items-center justify-center rounded-[6px] px-3 text-[12.5px]"
+                className="flex h-[22px] items-center justify-center rounded-[5px] px-2.5 text-[12px] leading-none"
                 style={s.engine === k
                   ? { background: 'var(--panel-solid)', color: 'var(--text)', fontWeight: 600, boxShadow: '0 1px 3px rgba(20,26,38,.14)' }
                   : { color: 'var(--muted)' }}>
