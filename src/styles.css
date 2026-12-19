@@ -71,6 +71,7 @@ input { user-select: text; -webkit-user-select: text; }
 .no-scrollbar { scrollbar-width: none; }
 
 .shell-bg { background: var(--bg); color: var(--text); }
+.island-top { border-radius: 18px 18px 0 0 !important; }
 .island {
   background: var(--panel);
   border: 1px solid var(--border);

@@ -120,7 +120,11 @@ export function SearchChrome(props: { state: ChromeState; cb: ChromeCallbacks })
 
   return (
     <div data-theme={s.theme} className={`relative h-full w-full ${animClass(s)}`}
-      onMouseEnter={() => cb.showBookmarks()}>
+      onMouseEnter={() => cb.showBookmarks()}
+      onDoubleClick={(e) => {
+        if ((e.target as HTMLElement).closest('button, input')) return
+        cb.winAction('max')
+      }}>
       <div className="flex h-[50px] items-center gap-2.5 px-1">
         {/* 后退 / 前进 / 刷新：JetBrains 分组按钮，与搜索框同高居中 */}
         <div className="flex h-9 shrink-0 items-center gap-[1px] rounded-[9px] border p-[2px]"
@@ -304,7 +308,7 @@ export function BookmarkChrome(props: { state: ChromeState; cb: ChromeCallbacks 
       <div
         ref={stripRef}
         className="anim-fade absolute top-0 right-0 left-0 flex h-[42px] items-center gap-1 border-b px-2"
-        style={{ background: 'var(--panel)', borderColor: 'var(--border)', borderRadius: '12px 12px 0 0' }}
+        style={{ background: 'var(--panel)', borderColor: 'var(--border)', borderRadius: '18px 18px 0 0' }}
         onMouseEnter={() => cb.keepBookmarks()}
         onMouseLeave={() => { if (!openFolder) cb.hideBookmarks() }}
       >
@@ -421,7 +425,11 @@ export function CornerChrome(props: { state: ChromeState; cb: ChromeCallbacks })
 
   return (
     <div data-theme={s.theme} className={`relative h-full w-full ${animClass(s)}`}
-      onMouseEnter={() => cb.showBookmarks()}>
+      onMouseEnter={() => cb.showBookmarks()}
+      onDoubleClick={(e) => {
+        if ((e.target as HTMLElement).closest('button, input')) return
+        cb.winAction('max')
+      }}>
       <div className="flex h-[50px] items-center justify-end gap-2 px-1">
         {s.winBtnPos === 'right' && (
           <div className="flex shrink-0 items-center gap-2">

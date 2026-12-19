@@ -530,7 +530,9 @@ export default function App() {
     const searchW = Math.min(888, Math.max(480, rootSize.w - 460))
     const rects: Record<string, { x: number; y: number; width: number; height: number; visible: boolean }> = {
       content: {
-        x: stage.x, y: stage.y, width: stage.w, height: stage.h,
+        // 网页子 WebView 是矩形无法圆角裁切：四边内缩 1px 露出主面板
+        // 边框，顶部 18px 弧度由边框+书签行弧度呈现，底部直角。
+        x: stage.x + 1, y: stage.y + 1, width: stage.w - 2, height: stage.h - 1,
         visible: !settingsOpen && !!active?.url,
       },
       search: {
@@ -827,7 +829,7 @@ export default function App() {
       <div className="flex min-h-0 flex-1 gap-2 px-2">
         {/* 左侧标签岛：可隐藏（细轨）/ 展开 / 锁定常驻 */}
         <aside
-          className="island flex shrink-0 flex-col p-2 transition-[width] duration-200"
+          className="island island-top flex shrink-0 flex-col p-2 transition-[width] duration-200"
           style={{ width: sidebarExpanded ? 238 : 60 }}
           onMouseEnter={() => { if (settings.sidebarMode === 'collapsed') setSidebarHover(true) }}
           onMouseLeave={() => setSidebarHover(false)}
@@ -917,8 +919,8 @@ ${t.url}`} onClick={() => openSmart(t.url, t.title)}
 
         {/* 主面板岛：白色网页占满，访问资料唯一主角 */}
         <main className="relative min-w-0 flex-1">
-          <div ref={stageRef} className="relative h-full w-full overflow-hidden rounded-xl border"
-            style={{ background: 'var(--panel-solid)', borderColor: 'var(--border)' }}>
+          <div ref={stageRef} className="relative h-full w-full overflow-hidden border" style={{ borderRadius: '18px 18px 0 0', background: 'var(--panel-solid)', borderColor: 'var(--border)' }}
+            >
             {settingsOpen ? (
               <SettingsPage
                 settings={settings} update={update} page={settingsPage} setPage={setSettingsPage}
