@@ -22,7 +22,8 @@ export type Settings = {
   macAnim: boolean
   animSpeed: number // 0.5 - 1.5
   reduceMotion: boolean
-  theme: 'white'
+  theme: 'light' | 'dark' // JetBrains 亮色 / 深色
+  sidebarMode: 'expanded' | 'collapsed' | 'locked' // 标签栏：展开 / 隐藏（细轨）/ 锁定常驻
   gmailNotif: boolean
   outlookNotif: boolean
   notifPos: 'top-right' | 'bottom-right' | 'off'
@@ -52,7 +53,8 @@ export const defaultSettings: Settings = {
   macAnim: true,
   animSpeed: 1,
   reduceMotion: false,
-  theme: 'white',
+  theme: 'light',
+  sidebarMode: 'expanded',
   gmailNotif: true,
   outlookNotif: true,
   notifPos: 'top-right',
@@ -69,6 +71,7 @@ const KEY = 'hunflow-settings'
 export function loadSettings(): Settings {
   try {
     const s = { ...defaultSettings, ...JSON.parse(localStorage.getItem(KEY) || '{}') }
+    if ((s.theme as string) === 'white') s.theme = 'light' // v0.1.4 液态玻璃主题迁移
     // 旧版「显示哪行」迁移到单行切换的默认来源
     if (!s.bookmarkSource && (s.bookmarkRows === 'google' || s.bookmarkRows === 'microsoft')) {
       s.bookmarkSource = s.bookmarkRows

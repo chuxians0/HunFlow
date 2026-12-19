@@ -7,10 +7,10 @@ import { Favicon, hostOf } from './Favicon'
 import { BookmarkChrome, CornerChrome, SearchChrome, type ChromeCallbacks } from './chrome'
 import MusicWidget from './MusicWidget'
 
-// v0.1.4 一个整体液态玻璃，不分区：
-// 左侧标签融合在外壳里，白色网页面板占满高度、大小永不变；
-// 搜索/书签/右上角/音乐是浮在网页上的玻璃浮层（主窗口内透明子图层），
-// 不占布局高度、不推挤不缩小页面。独立覆盖层窗口路线已彻底删除。
+// v0.1.5 JetBrains New UI 岛屿风格（浩平否掉 v0.1.4 液态玻璃）：
+// 灰底 + 白色/浅灰圆角岛面板 + 细边框，实色无玻璃。工具栏/左侧标签岛/
+// 主面板岛/底部状态栏；搜索/书签/右上角/音乐仍是主窗口内透明子图层
+// （v0.1.4 稳定架构，无独立悬浮窗），书签行浮层显示不缩小页面。
 
 const uid = () => Math.random().toString(36).slice(2, 9)
 const blankTab = (): Tab => ({ id: uid(), title: '新标签页', url: '', pinned: false })
@@ -35,7 +35,10 @@ export default function App() {
   const [notif, setNotif] = useState<null | { title: string; body: string }>(null)
   const [navError, setNavError] = useState<string | null>(null)
   const [stage, setStage] = useState({ x: 246, y: 14, w: 800, h: 600 })
-  const [heights, setHeights] = useState<Record<string, number>>({ search: 72, bookmark: 72, corner: 72, music: 84 })
+  const [heights, setHeights] = useState<Record<string, number>>({ search: 50, bookmark: 42, corner: 50, music: 40 })
+  const [rootSize, setRootSize] = useState({ w: 1440, h: 900 })
+  const [sidebarHover, setSidebarHover] = useState(false)
+  const rootRef = useRef<HTMLDivElement>(null)
   const [musicWide, setMusicWide] = useState(false)
   const stageRef = useRef<HTMLDivElement>(null)
   const active = tabs.find((t) => t.id === activeId) || tabs[0]
@@ -133,7 +136,7 @@ export default function App() {
   }, [])
 
   // 搜索建议下拉打开时藏起书签带，避免两层浮层互相遮挡
-  const bookmarkVisible = !settingsOpen && heights.search <= 72 && settings.bookmarkRows !== 'hidden' &&
+  const bookmarkVisible = !settingsOpen && heights.search <= 50 && settings.bookmarkRows !== 'hidden' &&
     (settings.bookmarkPinned || settings.bookmarkMode === 'always' ||
       (settings.bookmarkMode === 'auto' && (bmOpen || isBlank)))
 
@@ -163,30 +166,28 @@ export default function App() {
   const lastLayout = useRef('')
   useEffect(() => {
     if (!inTauri) return
-    const searchW = Math.min(700, Math.max(420, stage.w - 560))
-    const musicW = musicWide ? stage.w - 36 : Math.min(920, stage.w - 36)
+    const searchW = Math.min(888, Math.max(480, rootSize.w - 460))
     const rects: Record<string, { x: number; y: number; width: number; height: number; visible: boolean }> = {
       content: {
         x: stage.x, y: stage.y, width: stage.w, height: stage.h,
         visible: !settingsOpen && !!active?.url,
       },
       search: {
-        x: stage.x + (stage.w - searchW) / 2, y: stage.y,
-        width: searchW, height: heights.search, visible: !settingsOpen,
+        x: Math.round((rootSize.w - searchW) / 2), y: 0,
+        width: searchW, height: heights.search, visible: true,
       },
       bookmark: {
-        x: stage.x + 18, y: stage.y + 66,
-        width: stage.w - 36, height: heights.bookmark, visible: bookmarkVisible,
+        x: stage.x, y: stage.y,
+        width: stage.w, height: heights.bookmark, visible: bookmarkVisible,
       },
       corner: {
-        x: stage.x + stage.w - 392, y: stage.y,
-        width: 392, height: heights.corner, visible: !settingsOpen,
+        x: rootSize.w - 308, y: 0,
+        width: 300, height: heights.corner, visible: true,
       },
       music: {
-        x: stage.x + (stage.w - musicW) / 2,
-        y: stage.y + stage.h - heights.music,
-        width: musicW, height: heights.music,
-        visible: !settingsOpen && settings.musicEnabled,
+        x: 0, y: rootSize.h - heights.music,
+        width: rootSize.w, height: heights.music,
+        visible: settings.musicEnabled,
       },
     }
     const json = JSON.stringify(rects)
@@ -195,7 +196,7 @@ export default function App() {
     for (const [label, r] of Object.entries(rects)) {
       invoke('webview_set_bounds', { label, ...r }).catch(() => {})
     }
-  }, [stage, heights, musicWide, settingsOpen, active?.url, bookmarkVisible, settings.musicEnabled])
+  }, [stage, heights, rootSize, settingsOpen, active?.url, bookmarkVisible, settings.musicEnabled])
 
   // 舞台尺寸跟踪
   useEffect(() => {
@@ -208,9 +209,18 @@ export default function App() {
         return JSON.stringify(prev) === JSON.stringify(next) ? prev : next
       })
     }
+    const measureRoot = () => {
+      const r = rootRef.current?.getBoundingClientRect()
+      if (r) setRootSize((prev) => {
+        const next = { w: Math.round(r.width), h: Math.round(r.height) }
+        return prev.w === next.w && prev.h === next.h ? prev : next
+      })
+    }
     measure()
-    const ro = new ResizeObserver(measure)
+    measureRoot()
+    const ro = new ResizeObserver(() => { measure(); measureRoot() })
     ro.observe(el)
+    if (rootRef.current) ro.observe(rootRef.current)
     window.addEventListener('resize', measure)
     return () => { ro.disconnect(); window.removeEventListener('resize', measure) }
   }, [settingsOpen])
@@ -320,10 +330,8 @@ export default function App() {
   }
 
   const animClass = !settings.macAnim ? 'no-anim' : settings.reduceMotion ? 'reduce-motion' : ''
-  const rootStyle = {
-    '--glass-alpha': String(0.62 + settings.glassIntensity * 0.28),
-    '--anim-dur': `${0.38 / settings.animSpeed}s`,
-  } as React.CSSProperties
+  const rootStyle = {} as React.CSSProperties
+  const sidebarExpanded = settings.sidebarMode !== 'collapsed' || sidebarHover
 
   const winButtons = (
     <div className="flex shrink-0 items-center gap-2">
@@ -336,162 +344,215 @@ export default function App() {
       ) : (
         ([['─', 'min'], ['▢', 'max'], ['✕', 'close']] as const).map(([g, a]) => (
           <button key={a} onClick={() => winAction(a)}
-            className={`glass flex h-8 w-11 items-center justify-center rounded-full text-[13px] text-neutral-600 ${a === 'close' ? 'hover:bg-red-500 hover:text-white' : ''}`}>{g}</button>
+            className={`btn ${a === 'close' ? 'danger' : ''}`} style={{ width: 44 }}>{g}</button>
         ))
       )}
     </div>
   )
 
+  const newTab = () => {
+    const t = blankTab()
+    setTabs((ts) => [...ts, t]); setActiveId(t.id); setSettingsOpen(false)
+  }
+  const dragWindow = async (e: React.MouseEvent) => {
+    if ((e.target as HTMLElement).closest('button, .tab-row, input')) return
+    if (inTauri) {
+      const { getCurrentWindow } = await import('@tauri-apps/api/window')
+      getCurrentWindow().startDragging().catch(() => {})
+    }
+  }
+
   const tabRow = (t: Tab) => (
     <div
       key={t.id}
+      title={t.title}
       onClick={() => switchTab(t)}
-      className={`tab-row group flex items-center gap-2.5 rounded-2xl px-3 py-[11px] text-[13.5px] ${t.id === activeId && !settingsOpen
-        ? 'active glass font-bold text-neutral-900'
-        : 'border border-transparent text-neutral-700 hover:bg-white/50'}`}
+      className={`tab-row group flex min-h-[42px] items-center gap-2.5 rounded-lg py-1 pr-1 pl-2.5 text-[13.5px] ${t.id === activeId && !settingsOpen ? 'active font-semibold' : ''}`}
+      style={t.id === activeId && !settingsOpen
+        ? { background: 'var(--selected)', color: 'var(--text)' }
+        : { color: 'var(--text-2)' }}
+      onMouseEnter={(e) => { if (!(t.id === activeId && !settingsOpen)) e.currentTarget.style.background = 'var(--hover)' }}
+      onMouseLeave={(e) => { e.currentTarget.style.background = t.id === activeId && !settingsOpen ? 'var(--selected)' : 'transparent' }}
     >
-      {t.url
-        ? <span className="flex size-[27px] shrink-0 items-center justify-center rounded-lg border border-white/95 bg-white/90 shadow-sm"><Favicon url={t.url} size={17} /></span>
-        : <span className="flex size-[27px] shrink-0 items-center justify-center rounded-lg border border-white/95 bg-white/90 text-[11px] font-bold shadow-sm">＋</span>}
-      <span className="min-w-0 flex-1 truncate">{t.title}</span>
-      {t.pinned
-        ? <button title="取消固定" onClick={(e) => { e.stopPropagation(); setTabs((ts) => ts.map((x) => (x.id === t.id ? { ...x, pinned: false } : x))) }} className="shrink-0 text-[11px]">📌</button>
+      <span className="flex size-[22px] shrink-0 items-center justify-center rounded-md border"
+        style={{ background: 'var(--panel-solid)', borderColor: 'var(--border)' }}>
+        {t.url ? <Favicon url={t.url} size={16} /> : <span className="text-[11px] font-bold">＋</span>}
+      </span>
+      {sidebarExpanded && <span className="min-w-0 flex-1 truncate">{t.title}</span>}
+      {sidebarExpanded && (t.pinned
+        ? <button title="取消固定" className="btn" onClick={(e) => { e.stopPropagation(); setTabs((ts) => ts.map((x) => (x.id === t.id ? { ...x, pinned: false } : x))) }}>📌</button>
         : (
-          <span className="tab-actions flex shrink-0 items-center gap-0.5">
-            <button title="固定" onClick={(e) => { e.stopPropagation(); setTabs((ts) => ts.map((x) => (x.id === t.id ? { ...x, pinned: true } : x))) }}
-              className="rounded px-1 text-[11px] text-neutral-400 hover:text-neutral-900">📌</button>
-            <button title="关闭" onClick={(e) => { e.stopPropagation(); closeTab(t.id) }}
-              className="rounded px-1 text-sm text-neutral-400 hover:text-neutral-900">×</button>
+          <span className="tab-actions flex shrink-0 items-center">
+            <button title="固定" className="btn" onClick={(e) => { e.stopPropagation(); setTabs((ts) => ts.map((x) => (x.id === t.id ? { ...x, pinned: true } : x))) }}>📌</button>
+            <button title="关闭" className="btn" onClick={(e) => { e.stopPropagation(); closeTab(t.id) }}>×</button>
           </span>
-        )}
+        ))}
     </div>
   )
 
   return (
-    <div className={`shell-bg relative flex h-full overflow-hidden ${animClass}`} style={rootStyle}>
-      {/* 左侧标签：融合进整体，无卡片边框，下面留白 */}
-      <aside className="relative flex w-[232px] shrink-0 flex-col px-4 pt-6 pb-5"
-        onMouseDown={async (e) => {
-          if ((e.target as HTMLElement).closest('button, .tab-row')) return
-          if (inTauri) {
-            const { getCurrentWindow } = await import('@tauri-apps/api/window')
-            getCurrentWindow().startDragging().catch(() => {})
-          }
-        }}
+    <div ref={rootRef} data-theme={settings.theme}
+      className={`shell-bg relative flex h-full flex-col overflow-hidden ${animClass}`} style={rootStyle}>
+      {/* 工具栏：搜索/右上角子图层浮在这一行（真机），预览内嵌渲染 */}
+      <header className="flex h-[50px] shrink-0 items-center gap-2 px-3"
+        onMouseDown={dragWindow}
         onDoubleClick={(e) => {
-          if ((e.target as HTMLElement).closest('button, .tab-row')) return
+          if ((e.target as HTMLElement).closest('button, input')) return
           winAction('max')
         }}
         onMouseEnter={() => { if (settings.bookmarkMode === 'auto' && !isBlank) setBmOpen(true) }}
       >
-        {settings.winBtnPos === 'left' && <div className="px-2 pb-5">{winButtons}</div>}
-        <div className="flex items-center justify-between px-3 pb-4">
-          <span className="text-[13.5px] font-semibold text-neutral-700">标签页</span>
-          <button
-            title="新建标签页（Ctrl+T）"
-            onClick={() => { const t = blankTab(); setTabs((ts) => [...ts, t]); setActiveId(t.id); setSettingsOpen(false) }}
-            className="text-lg leading-none text-neutral-400 hover:text-neutral-900"
-          >＋</button>
-        </div>
-        <div className="scroll-thin min-h-0 flex-1 overflow-y-auto">
-          {tabs.filter((t) => t.pinned).map(tabRow)}
-          {tabs.some((t) => t.pinned) && tabs.some((t) => !t.pinned) && <div className="h-3" />}
-          {tabs.filter((t) => !t.pinned).map(tabRow)}
-        </div>
-        <button
-          onClick={() => { const t = blankTab(); setTabs((ts) => [...ts, t]); setActiveId(t.id); setSettingsOpen(false) }}
-          className="mt-4 flex h-[42px] shrink-0 items-center justify-center gap-2 rounded-full border border-dashed border-neutral-400/50 bg-white/40 text-[13px] text-neutral-500 hover:bg-white/70 hover:text-neutral-900"
-        >＋ 新标签页</button>
-        <button
-          onClick={() => setSettingsOpen((v) => !v)}
-          className={`mt-2.5 flex h-[42px] shrink-0 items-center justify-center gap-2 rounded-full text-[13px] ${settingsOpen ? 'bg-neutral-900 font-semibold text-white shadow-lg' : 'glass text-neutral-600 hover:text-neutral-900'}`}
-        >⚙ 设置</button>
-      </aside>
-
-      {/* 主面板：白色网页占满高度，大小永不变 */}
-      <main className="relative min-w-0 flex-1 py-[14px] pr-[14px]">
-        <div ref={stageRef} className="relative h-full w-full overflow-hidden rounded-[22px] bg-white shadow-[0_10px_36px_rgba(31,45,74,.10)]">
-          {settingsOpen ? (
-            <SettingsPage
-              settings={settings} update={update} page={settingsPage} setPage={setSettingsPage}
-              bookmarks={bookmarks}
-              openUrl={(url, title) => openInNewTab(url, title)}
-              previewNotif={() => {
-                setSettingsOpen(false)
-                setNotif({ title: '通知样式预览', body: '这是一条预览通知。真实邮件检测尚未接通，待真机验证。' })
-                setTimeout(() => setNotif(null), settings.notifDuration * 1000)
-              }}
-            />
-          ) : isBlank ? (
-            <div className="anim-fade flex h-full flex-col items-center justify-center px-8 text-center">
-              <div className="flex size-14 items-center justify-center rounded-full bg-neutral-900 text-2xl text-white shadow-lg">＋</div>
-              <h1 className="mt-6 text-[26px] font-semibold">新标签页</h1>
-              <p className="mt-2.5 text-[15px] text-neutral-400">在上面搜索，或从书签里选。网站直接在程序里打开，不跳转 Chrome / Edge。</p>
-            </div>
-          ) : !inTauri ? (
-            <div className="flex h-full flex-col items-center justify-center px-8 text-center">
-              <p className="mono text-sm text-neutral-500">{active.url}</p>
-              <p className="mt-2 text-sm text-neutral-400">网页预览环境无法内嵌打开，装到电脑上后在这里直接显示网站。</p>
-            </div>
-          ) : null}
-
-          {/* 网页预览环境：浮层内嵌渲染同一套组件（真机走子图层） */}
-          {!inTauri && !settingsOpen && (
-            <>
-              <div className="absolute top-0 left-1/2 z-20 w-[700px] max-w-[calc(100%-560px)] -translate-x-1/2" style={{ height: heights.search }}>
-                <SearchChrome state={chromeState} cb={cb} />
-              </div>
-              {bookmarkVisible && (
-                <div className="absolute top-[66px] right-[18px] left-[18px] z-20" style={{ height: heights.bookmark }}>
-                  <BookmarkChrome state={chromeState} cb={cb} />
-                </div>
-              )}
-              <div className="absolute top-0 right-0 z-20 w-[392px]" style={{ height: heights.corner }}>
-                <CornerChrome state={chromeState} cb={cb} />
-              </div>
-              {settings.musicEnabled && (
-                <div className="absolute right-0 bottom-0 left-0 z-20" style={{ height: heights.music }}>
-                  <MusicWidget settings={settings} openUrl={openInNewTab}
-                    onLayout={(h, wide) => cb.reportHeight('music', h, wide)} />
-                </div>
-              )}
-            </>
-          )}
-        </div>
-
-        {navError && (
-          <div className="anim-fade absolute bottom-8 left-1/2 z-40 max-w-[640px] -translate-x-1/2 rounded-2xl bg-neutral-900 px-5 py-3 text-sm text-white shadow-xl">
-            {navError}
+        {settings.winBtnPos === 'left' && winButtons}
+        <div className="min-w-0 flex-1" />
+        {!inTauri && (
+          <div className="absolute top-0 left-1/2 z-20 w-[888px] max-w-[calc(100%-460px)] -translate-x-1/2" style={{ height: heights.search }}>
+            <SearchChrome state={chromeState} cb={cb} />
           </div>
         )}
-      </main>
+        {!inTauri && (
+          <div className="absolute top-0 right-2 z-20 w-[300px]" style={{ height: heights.corner }}>
+            <CornerChrome state={chromeState} cb={cb} />
+          </div>
+        )}
+      </header>
+
+      <div className="flex min-h-0 flex-1 gap-2 px-2">
+        {/* 左侧标签岛：可隐藏（细轨）/ 展开 / 锁定常驻 */}
+        <aside
+          className="island flex shrink-0 flex-col p-2 transition-[width] duration-200"
+          style={{ width: sidebarExpanded ? 238 : 60 }}
+          onMouseEnter={() => { if (settings.sidebarMode === 'collapsed') setSidebarHover(true) }}
+          onMouseLeave={() => setSidebarHover(false)}
+        >
+          <div className={`flex items-center pb-2 ${sidebarExpanded ? 'justify-between pl-2' : 'flex-col gap-1'}`}>
+            {sidebarExpanded && <span className="text-[13px] font-semibold">标签页</span>}
+            <span className={`flex ${sidebarExpanded ? 'items-center' : 'flex-col items-center gap-1'}`}>
+              <button
+                title={settings.sidebarMode === 'locked' ? '标签栏已锁定，点击解锁' : '锁定标签栏（常驻展开）'}
+                className={`btn ${settings.sidebarMode === 'locked' ? 'on' : ''}`}
+                onClick={() => update({ sidebarMode: settings.sidebarMode === 'locked' ? 'expanded' : 'locked' })}
+              >{settings.sidebarMode === 'locked' ? '🔒' : '🔓'}</button>
+              {sidebarExpanded ? (
+                <button title="隐藏标签栏（收成细轨，悬停临时展开）" className="btn"
+                  onClick={() => { update({ sidebarMode: 'collapsed' }); setSidebarHover(false) }}>«</button>
+              ) : (
+                <button title="展开标签栏" className="btn"
+                  onClick={() => update({ sidebarMode: 'expanded' })}>»</button>
+              )}
+              <button title="新建标签页（Ctrl+T）" className="btn" onClick={newTab}>＋</button>
+            </span>
+          </div>
+          <div className="scroll-thin min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
+            {tabs.filter((t) => t.pinned).map(tabRow)}
+            {tabs.some((t) => t.pinned) && tabs.some((t) => !t.pinned) && <div className="h-2" />}
+            {tabs.filter((t) => !t.pinned).map(tabRow)}
+          </div>
+          {sidebarExpanded ? (
+            <>
+              <button onClick={newTab}
+                className="mt-2 flex h-9 shrink-0 items-center justify-center gap-2 rounded-lg border border-dashed text-[13px]"
+                style={{ borderColor: 'var(--border-strong)', color: 'var(--muted)', background: 'var(--panel-solid)' }}
+              >＋ 新标签页</button>
+              <button onClick={() => setSettingsOpen((v) => !v)}
+                className="mt-2 flex h-9 shrink-0 items-center justify-center gap-2 rounded-lg text-[13px]"
+                style={settingsOpen
+                  ? { background: 'var(--selected)', color: 'var(--text)', fontWeight: 600 }
+                  : { color: 'var(--text-2)' }}
+              >⚙ 设置</button>
+            </>
+          ) : (
+            <div className="mt-2 flex shrink-0 flex-col items-center gap-1">
+              <button title="新标签页" className="btn" onClick={newTab}>＋</button>
+              <button title="设置" className={`btn ${settingsOpen ? 'on' : ''}`}
+                onClick={() => setSettingsOpen((v) => !v)}>⚙</button>
+            </div>
+          )}
+        </aside>
+
+        {/* 主面板岛：白色网页占满，访问资料唯一主角 */}
+        <main className="relative min-w-0 flex-1">
+          <div ref={stageRef} className="relative h-full w-full overflow-hidden rounded-xl border"
+            style={{ background: 'var(--panel-solid)', borderColor: 'var(--border)' }}>
+            {settingsOpen ? (
+              <SettingsPage
+                settings={settings} update={update} page={settingsPage} setPage={setSettingsPage}
+                bookmarks={bookmarks}
+                openUrl={(url, title) => openInNewTab(url, title)}
+                previewNotif={() => {
+                  setSettingsOpen(false)
+                  setNotif({ title: '通知样式预览', body: '这是一条预览通知。真实邮件检测尚未接通，待真机验证。' })
+                  setTimeout(() => setNotif(null), settings.notifDuration * 1000)
+                }}
+              />
+            ) : isBlank ? (
+              <div className="anim-fade flex h-full flex-col items-center justify-center px-8 text-center">
+                <div className="flex size-14 items-center justify-center rounded-full text-2xl"
+                  style={{ background: 'var(--text)', color: 'var(--panel-solid)' }}>＋</div>
+                <h1 className="mt-6 text-[26px] font-semibold">新标签页</h1>
+                <p className="mt-2.5 text-[15px]" style={{ color: 'var(--muted)' }}>在上面搜索，或从书签里选。网站直接在程序里打开，不跳转 Chrome / Edge。</p>
+              </div>
+            ) : !inTauri ? (
+              <div className="flex h-full flex-col items-center justify-center px-8 text-center">
+                <p className="mono text-sm" style={{ color: 'var(--text-2)' }}>{active.url}</p>
+                <p className="mt-2 text-sm" style={{ color: 'var(--muted)' }}>网页预览环境无法内嵌打开，装到电脑上后在这里直接显示网站。</p>
+              </div>
+            ) : null}
+
+            {!inTauri && bookmarkVisible && (
+              <div className="absolute top-0 right-0 left-0 z-20" style={{ height: heights.bookmark }}>
+                <BookmarkChrome state={chromeState} cb={cb} />
+              </div>
+            )}
+          </div>
+
+          {navError && (
+            <div className="anim-fade absolute bottom-4 left-1/2 z-40 max-w-[640px] -translate-x-1/2 rounded-xl px-5 py-3 text-sm shadow-xl"
+              style={{ background: 'var(--text)', color: 'var(--panel-solid)' }}>
+              {navError}
+            </div>
+          )}
+        </main>
+      </div>
+
+      {/* 底部状态栏：音乐子图层浮在这一行（默认不开启） */}
+      <footer className="h-[40px] shrink-0" onMouseDown={dragWindow} />
+      {!inTauri && settings.musicEnabled && (
+        <div className="absolute right-0 bottom-0 left-0 z-20" style={{ height: heights.music }}>
+          <MusicWidget settings={settings} openUrl={openInNewTab}
+            onLayout={(h, wide) => cb.reportHeight('music', h, wide)} />
+        </div>
+      )}
     </div>
   )
 }
 
 function Seg<T extends string>({ value, options, onChange }: { value: T; options: [T, string][]; onChange: (v: T) => void }) {
   return (
-    <div className="flex w-fit flex-wrap gap-1 rounded-full border border-white/80 bg-white/50 p-1">
+    <div className="flex w-fit flex-wrap gap-[2px] rounded-lg p-[2px]" style={{ background: 'var(--bg)' }}>
       {options.map(([k, label]) => (
         <button key={k} onClick={() => onChange(k)}
-          className={`rounded-full px-5 py-2 text-sm ${value === k ? 'bg-neutral-900 font-semibold text-white shadow' : 'text-neutral-500 hover:text-neutral-900'}`}>{label}</button>
+          className="flex h-8 items-center justify-center rounded-md px-4 text-sm"
+          style={value === k
+            ? { background: 'var(--panel-solid)', color: 'var(--text)', fontWeight: 600, boxShadow: '0 1px 3px rgba(20,26,38,.14)' }
+            : { color: 'var(--muted)' }}>{label}</button>
       ))}
     </div>
   )
 }
 function Switch({ on, onChange }: { on: boolean; onChange: (v: boolean) => void }) {
   return (
-    <button onClick={() => onChange(!on)} className={`relative h-[30px] w-[52px] shrink-0 rounded-full transition-colors ${on ? 'bg-neutral-900' : 'bg-neutral-300'}`}>
-      <span className="absolute top-[3px] size-6 rounded-full bg-white shadow transition-all" style={{ left: on ? 25 : 3 }} />
+    <button onClick={() => onChange(!on)} className="relative h-[24px] w-[42px] shrink-0 rounded-full transition-colors"
+      style={{ background: on ? 'var(--accent)' : 'var(--border-strong)' }}>
+      <span className="absolute top-[3px] size-[18px] rounded-full bg-white shadow transition-all" style={{ left: on ? 21 : 3 }} />
     </button>
   )
 }
 function Row({ title, desc, children }: { title: string; desc?: string; children: React.ReactNode }) {
   return (
-    <div className="flex items-center gap-6 border-b border-neutral-900/5 py-4 last:border-0">
+    <div className="flex items-center gap-6 border-b py-4 last:border-0" style={{ borderColor: 'var(--border)' }}>
       <div className="min-w-0 flex-1">
         <div className="text-[15px]">{title}</div>
-        {desc && <div className="mt-0.5 text-[13px] leading-relaxed text-neutral-400">{desc}</div>}
+        {desc && <div className="mt-0.5 text-[13px] leading-relaxed" style={{ color: 'var(--muted)' }}>{desc}</div>}
       </div>
       {children}
     </div>
@@ -499,9 +560,9 @@ function Row({ title, desc, children }: { title: string; desc?: string; children
 }
 function Card({ title, desc, children }: { title: string; desc?: string; children: React.ReactNode }) {
   return (
-    <section className="glass mb-5 rounded-[24px] px-7 py-5">
+    <section className="island mb-4 px-6 py-4">
       <h3 className="text-[17px] font-semibold">{title}</h3>
-      {desc && <p className="mt-1.5 text-sm leading-relaxed text-neutral-500">{desc}</p>}
+      {desc && <p className="mt-1.5 text-sm leading-relaxed" style={{ color: 'var(--muted)' }}>{desc}</p>}
       <div className="mt-2">{children}</div>
     </section>
   )
@@ -519,13 +580,16 @@ function SettingsPage(props: {
   const { settings: s, update, page, setPage } = props
   const pages = ['通用', '账号与同步', '展示', '外观', '通知', '隐私', '快捷键', '关于']
   return (
-    <div className="shell-bg scroll-thin h-full overflow-y-auto px-12 py-9">
+    <div data-theme={s.theme} className="scroll-thin h-full overflow-y-auto px-10 py-8" style={{ background: 'var(--panel-solid)', color: 'var(--text)' }}>
       <div className="mx-auto max-w-[880px]">
         <h1 className="text-[30px] font-semibold">设置</h1>
         <div className="mt-5 mb-7 flex flex-wrap gap-1.5">
           {pages.map((p) => (
             <button key={p} onClick={() => setPage(p)}
-              className={`rounded-full px-5 py-2 text-sm ${page === p ? 'bg-neutral-900 font-semibold text-white shadow-lg' : 'glass text-neutral-600 hover:text-neutral-900'}`}>
+              className="flex h-8 items-center justify-center rounded-lg px-4 text-sm"
+              style={page === p
+                ? { background: 'var(--selected)', color: 'var(--text)', fontWeight: 600 }
+                : { color: 'var(--text-2)' }}>
               {p}
             </button>
           ))}
@@ -533,7 +597,7 @@ function SettingsPage(props: {
         <h2 className="mb-5 text-[22px] font-semibold">{page}</h2>
 
         {page === '通用' && <>
-          <Card title="搜索引擎" desc="在顶部搜索胶囊输入关键词时用哪个搜索。也可以直接点胶囊右边的 Google / Bing 切换。">
+          <Card title="搜索引擎" desc="在顶部搜索框输入关键词时用哪个搜索。也可以直接点搜索框右边的 Google / Bing 切换。">
             <div className="py-3"><Seg value={s.engine} onChange={(v) => update({ engine: v })} options={[['google', 'Google（Chrome）'], ['bing', 'Bing（Edge）']]} /></div>
           </Card>
           <Card title="账号头像与名字" desc="登录 Google 或 Microsoft 后自动获取头像和名字，显示在右上角。自动获取尚未接通，待真机验证；现在右上角显示「未登录」占位。">
@@ -548,7 +612,7 @@ function SettingsPage(props: {
         {page === '账号与同步' && <>
           <Card title="Google 账号" desc="在程序内打开 Google 登录页，登录状态保存在程序里，之后打开其他网站可直接用 Google 账号登录，不跳转 Chrome。Google 是否拦截内嵌 WebView 登录，待真机验证。">
             <div className="py-3">
-              <button onClick={() => props.openUrl('https://accounts.google.com/', 'Google 登录')} className="rounded-full bg-neutral-900 px-6 py-2.5 text-sm font-semibold text-white shadow">在程序内登录 Google</button>
+              <button onClick={() => props.openUrl('https://accounts.google.com/', 'Google 登录')} className="flex h-9 items-center rounded-lg px-5 text-sm font-semibold" style={{ background: 'var(--text)', color: 'var(--panel-solid)' }}>在程序内登录 Google</button>
             </div>
             <Row title="同步书签" desc="当前版本读取本机 Chrome 的书签文件显示；账号云同步待验证"><Switch on={s.syncBookmarks} onChange={(v) => update({ syncBookmarks: v })} /></Row>
             <Row title="同步标签页" desc="待验证，尚未接通"><Switch on={s.syncTabs} onChange={(v) => update({ syncTabs: v })} /></Row>
@@ -556,7 +620,7 @@ function SettingsPage(props: {
           </Card>
           <Card title="Microsoft 账号" desc="在程序内打开 Microsoft 登录页，登录状态保存在程序里，不跳转 Edge。">
             <div className="py-3">
-              <button onClick={() => props.openUrl('https://login.microsoftonline.com/', 'Microsoft 登录')} className="rounded-full border border-neutral-300 bg-white/70 px-6 py-2.5 text-sm font-semibold">在程序内登录 Microsoft</button>
+              <button onClick={() => props.openUrl('https://login.microsoftonline.com/', 'Microsoft 登录')} className="flex h-9 items-center rounded-lg border px-5 text-sm font-semibold" style={{ borderColor: 'var(--border-strong)', color: 'var(--text)' }}>在程序内登录 Microsoft</button>
             </div>
           </Card>
           <Card title="网站登录状态">
@@ -579,13 +643,15 @@ function SettingsPage(props: {
           <Card title="收藏数据" desc="直接读取本机 Chrome / Edge 的书签文件，不经过云端。读不到时如实显示为空，不会塞假书签。">
             <Row title="Google 书签" desc={`已读到 ${props.bookmarks?.chrome.length ?? 0} 项`}><span /></Row>
             <Row title="Microsoft 收藏夹" desc={`已读到 ${props.bookmarks?.edge.length ?? 0} 项`}><span /></Row>
-            {(props.bookmarks?.notes || []).map((n, i) => <p key={i} className="py-1 text-[13px] text-neutral-400">{n}</p>)}
+            {(props.bookmarks?.notes || []).map((n, i) => <p key={i} className="py-1 text-[13px]" style={{ color: 'var(--muted)' }}>{n}</p>)}
+          </Card>
+          <Card title="标签栏">
+            <Row title="标签栏状态" desc="展开：图标加名字；隐藏：收成细图标轨，悬停临时展开；锁定：常驻展开不自动隐藏">
+              <Seg value={s.sidebarMode} onChange={(v) => update({ sidebarMode: v })} options={[['expanded', '展开'], ['collapsed', '隐藏'], ['locked', '锁定']]} />
+            </Row>
           </Card>
           <Card title="音乐">
-            <Row title="显示音乐胶囊" desc="底部液态玻璃胶囊，只显歌词，悬停出控制；歌单左侧浮出 5 首、展开 10 首"><Switch on={s.musicEnabled} onChange={(v) => update({ musicEnabled: v })} /></Row>
-            <Row title="液态玻璃强度" desc="往右更透、往左更实，文字始终看得清">
-              <input type="range" min={0} max={1} step={0.05} value={s.glassIntensity} onChange={(e) => update({ glassIntensity: Number(e.target.value) })} className="w-44 accent-neutral-900" />
-            </Row>
+            <Row title="显示音乐状态栏" desc="底部状态栏，默认不开启、不自动播放，点播放才开始；歌单左侧面板 5 首、展开 10 首"><Switch on={s.musicEnabled} onChange={(v) => update({ musicEnabled: v })} /></Row>
           </Card>
         </>}
 
@@ -594,15 +660,17 @@ function SettingsPage(props: {
             <Row title="按钮位置"><Seg value={s.winBtnPos} onChange={(v) => update({ winBtnPos: v })} options={[['left', '左侧'], ['right', '右侧']]} /></Row>
             <Row title="按钮样式"><Seg value={s.winBtnStyle} onChange={(v) => update({ winBtnStyle: v })} options={[['mac', 'Mac 样式'], ['windows', 'Windows 样式']]} /></Row>
           </Card>
-          <Card title="动画" desc="交互动画接近 macOS：弹性展开、书签拉开、滑入滑出。">
+          <Card title="动画" desc="轻量过渡动画，接近 macOS 的顺滑感。">
             <Row title="接近 macOS 的动画"><Switch on={s.macAnim} onChange={(v) => update({ macAnim: v })} /></Row>
             <Row title="动画速度">
-              <input type="range" min={0.5} max={1.5} step={0.1} value={s.animSpeed} onChange={(e) => update({ animSpeed: Number(e.target.value) })} className="w-44 accent-neutral-900" />
+              <input type="range" min={0.5} max={1.5} step={0.1} value={s.animSpeed} onChange={(e) => update({ animSpeed: Number(e.target.value) })} className="w-44" style={{ accentColor: 'var(--accent)' }} />
             </Row>
             <Row title="减少动态" desc="动画退回简单的淡入淡出"><Switch on={s.reduceMotion} onChange={(v) => update({ reduceMotion: v })} /></Row>
           </Card>
           <Card title="主题">
-            <Row title="主题" desc="整体液态玻璃外壳，白色网页面板"><Seg value={s.theme} onChange={() => {}} options={[['white', '液态玻璃']]} /></Row>
+            <Row title="主题" desc="JetBrains New UI 岛屿风格：实色面板、细边框">
+              <Seg value={s.theme} onChange={(v) => update({ theme: v })} options={[['light', '亮色'], ['dark', '深色']]} />
+            </Row>
           </Card>
         </>}
 
@@ -614,18 +682,18 @@ function SettingsPage(props: {
               <Seg value={s.notifPos} onChange={(v) => update({ notifPos: v })} options={[['top-right', '右上角'], ['bottom-right', '右下角'], ['off', '不弹出']]} />
             </Row>
             <Row title="停留时长" desc={`${s.notifDuration} 秒后自动消失`}>
-              <input type="range" min={3} max={20} step={1} value={s.notifDuration} onChange={(e) => update({ notifDuration: Number(e.target.value) })} className="w-44 accent-neutral-900" />
+              <input type="range" min={3} max={20} step={1} value={s.notifDuration} onChange={(e) => update({ notifDuration: Number(e.target.value) })} className="w-44" style={{ accentColor: 'var(--accent)' }} />
             </Row>
             <Row title="免打扰" desc="这个时间段内不弹通知">
               <span className="flex items-center gap-2">
-                <input type="time" value={s.dndStart} onChange={(e) => update({ dndStart: e.target.value })} className="mono rounded-lg border border-neutral-200 bg-white/70 px-2 py-1 text-sm" />
-                <span className="text-neutral-300">–</span>
-                <input type="time" value={s.dndEnd} onChange={(e) => update({ dndEnd: e.target.value })} className="mono rounded-lg border border-neutral-200 bg-white/70 px-2 py-1 text-sm" />
+                <input type="time" value={s.dndStart} onChange={(e) => update({ dndStart: e.target.value })} className="mono h-8 rounded-lg border px-2 text-sm" style={{ borderColor: 'var(--border)', background: 'var(--panel-solid)', color: 'var(--text)' }} />
+                <span style={{ color: 'var(--muted)' }}>–</span>
+                <input type="time" value={s.dndEnd} onChange={(e) => update({ dndEnd: e.target.value })} className="mono h-8 rounded-lg border px-2 text-sm" style={{ borderColor: 'var(--border)', background: 'var(--panel-solid)', color: 'var(--text)' }} />
                 <Switch on={s.dndEnabled} onChange={(v) => update({ dndEnabled: v })} />
               </span>
             </Row>
             <div className="py-3">
-              <button onClick={props.previewNotif} className="rounded-full bg-neutral-900 px-6 py-2.5 text-sm font-semibold text-white shadow">预览通知样式</button>
+              <button onClick={props.previewNotif} className="flex h-9 items-center rounded-lg px-5 text-sm font-semibold" style={{ background: 'var(--text)', color: 'var(--panel-solid)' }}>预览通知样式</button>
             </div>
           </Card>
         </>}
@@ -644,14 +712,14 @@ function SettingsPage(props: {
               ['切换到下一个标签页', 'Ctrl + Tab'],
               ['收起浮层', 'Esc'],
             ].map(([k, v]) => (
-              <Row key={k} title={k}><span className="mono rounded-lg border border-neutral-200 bg-white/70 px-3 py-1 text-[13px]">{v}</span></Row>
+              <Row key={k} title={k}><span className="mono flex h-8 items-center rounded-lg border px-3 text-[13px]" style={{ borderColor: 'var(--border)', background: 'var(--panel)' }}>{v}</span></Row>
             ))}
           </Card>
         </>}
 
         {page === '关于' && <>
-          <Card title="混流 HunFlow" desc="一个整体液态玻璃的极简标签页软件：主面板访问资料，搜索、书签、音乐都是浮层。">
-            <Row title="版本"><span className="mono text-sm">v0.1.4</span></Row>
+          <Card title="混流 HunFlow" desc="JetBrains 岛屿风格的极简标签页软件：主面板访问资料，左侧标签，书签单行切换，音乐默认不开启。">
+            <Row title="版本"><span className="mono text-sm">v0.1.5</span></Row>
             <Row title="名字" desc="混流 HunFlow，以混屿的「混」起名"><span /></Row>
             <Row title="归属"><span className="text-sm">© 2026 混屿工作室 · chuxians</span></Row>
             <Row title="说明" desc="个人开源项目，完全免费。收费卖本工具的一律是骗子，请只从官方仓库下载。"><span /></Row>

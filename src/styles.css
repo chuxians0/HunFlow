@@ -13,16 +13,51 @@
   font-display: swap;
 }
 
+/* 字体定死：英文/网址/代码/数字 JetBrains Mono，中文 MiSans。
+   JetBrains Mono 没有汉字字形，中文自动落到 MiSans。 */
 @theme {
-  --font-sans: MiSans, 'PingFang SC', 'Microsoft YaHei', ui-sans-serif, system-ui, sans-serif;
-  --font-mono: 'JetBrains Mono', Consolas, ui-monospace, monospace;
+  --font-sans: 'JetBrains Mono', MiSans, 'PingFang SC', 'Microsoft YaHei', ui-sans-serif, system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono', MiSans, Consolas, ui-monospace, monospace;
+}
+
+/* JetBrains New UI Islands：实色、细边框、圆角岛、选中行实色高亮。
+   无玻璃、无光晕。亮色默认，[data-theme=dark] 切 JetBrains 深色。 */
+:root, [data-theme='light'] {
+  --bg: #eceef1;
+  --panel: #f7f8fa;
+  --panel-solid: #ffffff;
+  --border: #dfe2e7;
+  --border-strong: #cfd3da;
+  --text: #1d1f23;
+  --text-2: #3c4048;
+  --muted: #8a8f98;
+  --hover: #e4e7ed;
+  --active: #d8dce3;
+  --selected: #dbe7fd;
+  --accent: #3574f0;
+  --shadow: 0 8px 28px rgba(20,26,38,.14);
+}
+[data-theme='dark'] {
+  --bg: #2b2d30;
+  --panel: #1e1f22;
+  --panel-solid: #2b2d30;
+  --border: #393b40;
+  --border-strong: #4e5157;
+  --text: #dfe1e5;
+  --text-2: #bcbec4;
+  --muted: #868a91;
+  --hover: #393b40;
+  --active: #43454a;
+  --selected: #2e436e;
+  --accent: #3574f0;
+  --shadow: 0 8px 28px rgba(0,0,0,.45);
 }
 
 html, body, #root { height: 100%; }
 body {
   font-family: var(--font-sans);
-  background: #f7f9fc;
-  color: #111;
+  background: var(--bg);
+  color: var(--text);
   overflow: hidden;
   user-select: none;
   -webkit-user-select: none;
@@ -30,76 +65,63 @@ body {
 input { user-select: text; -webkit-user-select: text; }
 .mono { font-family: var(--font-mono); }
 .scroll-thin::-webkit-scrollbar { width: 8px; height: 8px; }
-.scroll-thin::-webkit-scrollbar-thumb { background: rgba(120,135,155,.35); border-radius: 8px; }
+.scroll-thin::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 8px; }
 .scroll-thin::-webkit-scrollbar-track { background: transparent; }
 .no-scrollbar::-webkit-scrollbar { display: none; }
 .no-scrollbar { scrollbar-width: none; }
 
-/* 整体液态玻璃外壳底：淡淡色彩光晕，玻璃有东西可透 */
-.shell-bg {
-  background:
-    radial-gradient(900px 520px at 12% 0%, rgba(125,211,252,.55), transparent 65%),
-    radial-gradient(820px 520px at 92% 12%, rgba(196,181,253,.50), transparent 65%),
-    radial-gradient(760px 560px at 55% 108%, rgba(253,186,116,.45), transparent 65%),
-    radial-gradient(620px 420px at 8% 96%, rgba(110,231,183,.40), transparent 65%),
-    #f7f9fc;
+.shell-bg { background: var(--bg); color: var(--text); }
+.island {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
 }
+.panel-solid {
+  background: var(--panel-solid);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow);
+}
+.t2 { color: var(--text-2); }
+.muted { color: var(--muted); }
 
-/* 静态液态玻璃材质（OneMoreThink 组件材质思路）：半透明渐变 + 内高光 +
-   边缘亮线 + 柔和阴影。静止不跑实时 WebGL，浮层图层里靠透明合成
-   透出底下网页/外壳色彩，不频闪。--glass-alpha 由设置控制。 */
-.glass {
-  background: linear-gradient(135deg,
-    rgba(255,255,255,calc(var(--glass-alpha,.78) + .10)) 0%,
-    rgba(255,255,255,var(--glass-alpha,.78)) 48%,
-    rgba(220,238,255,calc(var(--glass-alpha,.78) - .06)) 100%);
-  border: 1px solid rgba(255,255,255,.88);
-  box-shadow:
-    0 14px 40px rgba(31,45,74,.14),
-    inset 0 1px 0 rgba(255,255,255,.95),
-    inset 0 -1px 0 rgba(255,255,255,.45);
-  backdrop-filter: blur(24px) saturate(1.7);
-  -webkit-backdrop-filter: blur(24px) saturate(1.7);
+/* 全局按钮统一规格：32×32 点击区、图标 16–18px 正居中、圆角 8px、
+   悬停浅灰高亮、按下加深、禁用灰掉。所有按钮走这一套。 */
+.btn {
+  width: 32px; height: 32px; flex: none;
+  display: inline-flex; align-items: center; justify-content: center;
+  border-radius: 8px; color: var(--text-2);
+  font-size: 15px; line-height: 1; cursor: pointer;
+  background: transparent; border: none; padding: 0;
 }
-.glass-strong {
-  background: linear-gradient(150deg, rgba(255,255,255,.94), rgba(248,250,252,.90));
-  border: 1px solid rgba(255,255,255,.95);
-  box-shadow:
-    0 20px 52px rgba(31,45,74,.18),
-    inset 0 1px 0 rgba(255,255,255,1);
-  backdrop-filter: blur(26px) saturate(1.7);
-  -webkit-backdrop-filter: blur(26px) saturate(1.7);
-}
+.btn svg { display: block; width: 18px; height: 18px; margin: auto; }
+.btn:hover { background: var(--hover); color: var(--text); }
+.btn:active { background: var(--active); }
+.btn:disabled, .btn.off { color: var(--border-strong); cursor: default; background: transparent; }
+.btn.on { background: var(--hover); color: var(--text); }
+.btn.primary { background: var(--text); color: var(--panel-solid); border-radius: 50%; }
+.btn.primary:hover { background: var(--text-2); color: var(--panel-solid); }
+.btn.danger:hover { background: #e5484d; color: #fff; }
 
 @keyframes fade-in { from { opacity: 0; } to { opacity: 1; } }
-@keyframes pop-in { 0% { opacity: 0; transform: scale(.94) translateY(8px); } 60% { opacity: 1; transform: scale(1.015) translateY(-2px); } 100% { opacity: 1; transform: scale(1) translateY(0); } }
-@keyframes slide-in-right { from { opacity: 0; transform: translateX(40px); } to { opacity: 1; transform: translateX(0); } }
-/* 书签带显示时从中间向两边直接拉开整行 */
-@keyframes bm-open {
-  from { opacity: 0; clip-path: inset(0 42% 0 42% round 999px); transform: translateY(-4px); }
-  to { opacity: 1; clip-path: inset(0 0 0 0 round 999px); transform: translateY(0); }
-}
-@keyframes bm-items { from { opacity: 0; transform: translateX(14px); } to { opacity: 1; transform: translateX(0); } }
-.anim-fade { animation: fade-in .25s ease; }
-.anim-pop { animation: pop-in var(--anim-dur, .38s) cubic-bezier(.22, 1.25, .36, 1); }
-.anim-notif { animation: slide-in-right var(--anim-dur, .38s) cubic-bezier(.22, 1.2, .36, 1); }
-.anim-bm-open { animation: bm-open var(--anim-dur, .38s) cubic-bezier(.22, 1.15, .36, 1); }
-.anim-bm-items { animation: bm-items .3s ease; }
-.reduce-motion .anim-pop, .reduce-motion .anim-notif, .reduce-motion .anim-bm-open, .reduce-motion .anim-bm-items { animation: fade-in .18s ease; }
-.no-anim .anim-pop, .no-anim .anim-notif, .no-anim .anim-fade, .no-anim .anim-bm-open, .no-anim .anim-bm-items { animation: none; }
+@keyframes pop-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
+@keyframes slide-in-right { from { opacity: 0; transform: translateX(24px); } to { opacity: 1; transform: translateX(0); } }
+.anim-fade { animation: fade-in .18s ease; }
+.anim-pop { animation: pop-in .18s ease; }
+.anim-notif { animation: slide-in-right .22s ease; }
+.reduce-motion .anim-pop, .reduce-motion .anim-notif { animation: fade-in .12s ease; }
+.no-anim .anim-pop, .no-anim .anim-notif, .no-anim .anim-fade { animation: none; }
 
-.tab-row .tab-actions { opacity: 0; transition: opacity .15s; }
+.tab-row .tab-actions { opacity: 0; transition: opacity .12s; }
 .tab-row:hover .tab-actions, .tab-row.active .tab-actions { opacity: 1; }
 .win-btn-mac .glyph { opacity: 0; }
 .win-btn-mac:hover .glyph { opacity: 1; }
 
 button { cursor: pointer; }
-button:active { opacity: .72; }
 .tab-row { cursor: pointer; }
 
 /* 音乐均衡器小柱（纯 CSS，播放时动，暂停静止） */
 .eq { display: flex; align-items: flex-end; gap: 2.5px; height: 14px; }
-.eq i { width: 3px; border-radius: 2px; background: #111; display: block; height: 5px; }
+.eq i { width: 3px; border-radius: 2px; background: var(--accent); display: block; height: 5px; }
 .eq.playing i { animation: eq-bounce .9s ease-in-out infinite alternate; }
 .eq.playing i:nth-child(2) { animation-delay: .25s; }
 .eq.playing i:nth-child(3) { animation-delay: .5s; }

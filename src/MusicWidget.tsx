@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
 import type { Settings } from './shared'
 
-// 音乐：底部液态玻璃胶囊浮层（主窗口内子图层，不是独立悬浮窗）。
-// 平时只显示一行歌词逐字高亮 + 封面歌名 + 均衡器 + 歌单图标；
-// 悬停才出汽水/网易云切换、喜欢、上一首、暂停、下一首。
-// 歌单从左侧浮出玻璃小面板，默认 5 首、展开 10 首可滚动，
-// 自动播放开关、红心、点歌切换，点外部/Esc 收起，不推挤主面板。
+// 音乐：底部 JetBrains 状态栏（主窗口内子图层，不是独立悬浮窗）。
+// 默认不开启：打开软件不唱歌、不自动播放，状态栏显示「音乐未开启」，
+// 点播放才开始。播放后一行歌词逐字高亮，悬停出汽水/网易云切换、
+// 喜欢、上一首、暂停、下一首。歌单左侧面板默认 5 首、展开 10 首，
+// 自动播放开关、红心、点歌切换，点外部/Esc 收起。
 // 汽水/网易云真实播放与实时歌词尚未接通，歌单/歌名/歌词是标注
 // 「示例」的演示；登录按钮在程序内新开标签打开网页版。
 
@@ -13,13 +13,13 @@ type DemoSong = { title: string; artist: string; lyric: string; hue: number }
 const DEMO: DemoSong[] = [
   { title: '示例歌曲一', artist: '示例歌手', lyric: '歌词逐字唱到哪里，就亮到哪里', hue: 205 },
   { title: '示例歌曲二', artist: '示例歌手', lyric: '换一首歌，封面和歌名一起切换', hue: 340 },
-  { title: '示例歌曲三', artist: '示例歌手', lyric: '悬停胶囊，控制按钮才浮出来', hue: 38 },
+  { title: '示例歌曲三', artist: '示例歌手', lyric: '悬停状态栏，控制按钮才浮出来', hue: 38 },
   { title: '示例歌曲四', artist: '示例歌手', lyric: '红心收藏过的歌，会进我喜欢的歌单', hue: 150 },
   { title: '示例歌曲五', artist: '示例歌手', lyric: '自动播放开着，播完接着下一首', hue: 265 },
   { title: '示例歌曲六', artist: '示例歌手', lyric: '歌单默认五首，展开能看十首', hue: 190 },
   { title: '示例歌曲七', artist: '示例歌手', lyric: '汽水和网易云，悬停就能切换', hue: 320 },
-  { title: '示例歌曲八', artist: '示例歌手', lyric: '胶囊浮在页面上，不占页面高度', hue: 95 },
-  { title: '示例歌曲九', artist: '示例歌手', lyric: '液态玻璃静止不闪，歌词看得清', hue: 250 },
+  { title: '示例歌曲八', artist: '示例歌手', lyric: '状态栏实色清楚，不占页面高度', hue: 95 },
+  { title: '示例歌曲九', artist: '示例歌手', lyric: '默认不开启，点播放才开始唱', hue: 250 },
   { title: '示例歌曲十', artist: '示例歌手', lyric: '登录之后，这里同步真实歌单', hue: 15 },
 ]
 const LOGIN_URLS = {
@@ -45,7 +45,6 @@ function loadPrefs(): Prefs {
 export default function MusicWidget(props: {
   settings: Settings
   openUrl: (url: string, title: string) => void
-  // 歌单展开时需要更高/更宽的图层矩形，通知主界面调整子图层边界
   onLayout: (height: number, wide: boolean) => void
 }) {
   const { settings, openUrl, onLayout } = props
@@ -53,18 +52,20 @@ export default function MusicWidget(props: {
     () => new URLSearchParams(location.search).has('music-playlist'))
   const [showAll, setShowAll] = useState(false)
   const [hover, setHover] = useState(false)
-  const [playing, setPlaying] = useState(true)
+  // 默认不开启：started=false 时不播放、不走进度，点播放才开始
+  const [started, setStarted] = useState(
+    () => new URLSearchParams(location.search).has('music-playing'))
+  const [playing, setPlaying] = useState(false)
   const [idx, setIdx] = useState(0)
-  const [progress, setProgress] = useState(0.32)
+  const [progress, setProgress] = useState(0)
   const [prefs, setPrefs] = useState<Prefs>(loadPrefs)
   const hoverTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const song = DEMO[idx]
   const source = prefs.source
 
   useEffect(() => { localStorage.setItem(PREF_KEY, JSON.stringify(prefs)) }, [prefs])
-  useEffect(() => { onLayout(playlistOpen ? 470 : 84, playlistOpen) }, [playlistOpen, onLayout])
+  useEffect(() => { onLayout(playlistOpen ? 480 : 40, true) }, [playlistOpen, onLayout])
 
-  // 点外部（图层失焦）/ Esc 收起歌单，不写死展开状态
   useEffect(() => {
     const close = () => { setPlaylistOpen(false); setShowAll(false) }
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') close() }
@@ -73,6 +74,7 @@ export default function MusicWidget(props: {
     return () => { window.removeEventListener('blur', close); window.removeEventListener('keydown', onKey) }
   }, [])
 
+  const start = () => { setStarted(true); setPlaying(true) }
   const next = (auto = false) => {
     setIdx((i) => (i + 1) % DEMO.length)
     setProgress(0)
@@ -82,7 +84,6 @@ export default function MusicWidget(props: {
 
   useEffect(() => {
     if (!playing) return
-    // 进度 0.5 秒一跳 + CSS 线性过渡，静止不重绘、播放不频闪
     const t = setInterval(() => setProgress((p) => Math.min(1, p + 0.5 / 30)), 500)
     return () => clearInterval(t)
   }, [playing])
@@ -96,17 +97,6 @@ export default function MusicWidget(props: {
 
   if (!settings.musicEnabled) return null
 
-  const cover = (s: number, radius: string, hue = song.hue) => (
-    <div
-      className="flex shrink-0 items-center justify-center text-white shadow-md"
-      style={{
-        width: s, height: s, borderRadius: radius, fontSize: s * 0.42,
-        background: `conic-gradient(from 210deg, hsl(${hue} 85% 45%), #111 55%, hsl(${hue} 85% 45%))`,
-        filter: playing ? 'none' : 'grayscale(.8)',
-        transition: 'filter .3s',
-      }}
-    >♪</div>
-  )
   const liked = prefs.liked.includes(idx)
   const toggleLike = () => setPrefs((p) => ({
     ...p,
@@ -115,32 +105,27 @@ export default function MusicWidget(props: {
   const chars = [...song.lyric]
   const lit = Math.floor(chars.length * progress)
   const visibleSongs = showAll ? DEMO : DEMO.slice(0, 5)
-
-  const ctl = (glyph: string, onClick: () => void, title: string, big = false) => (
-    <button
-      title={title}
-      onClick={onClick}
-      className={`flex items-center justify-center rounded-full transition-transform hover:scale-110 active:scale-95 ${big ? 'bg-neutral-900 text-white shadow-lg' : 'bg-white/70 text-neutral-900 shadow'}`}
-      style={{ width: big ? 40 : 34, height: big ? 40 : 34, fontSize: big ? 15 : 13 }}
-    >{glyph}</button>
-  )
+  const totalSec = 222
+  const curSec = Math.floor(progress * totalSec)
+  const fmt = (n: number) => `${String(Math.floor(n / 60)).padStart(2, '0')}:${String(n % 60).padStart(2, '0')}`
 
   return (
-    <div className="relative h-full w-full">
-      {/* 歌单：左侧液态玻璃小面板，默认 5 首，展开 10 首 */}
+    <div data-theme={settings.theme} className="relative h-full w-full">
+      {/* 歌单：左侧实色面板，默认 5 首，展开 10 首 */}
       {playlistOpen && (
-        <div className="glass-strong anim-pop absolute bottom-[84px] left-[18px] w-[396px] max-w-[calc(100%-36px)] rounded-[24px] p-2">
-          <div className="flex items-center gap-2.5 px-3.5 pt-2 pb-2.5">
-            <b className="text-[15px]">歌单</b>
-            <span className="text-[11px] text-neutral-400">{LOGIN_URLS[source].full} · 示例歌单，登录后同步</span>
-            <span className="ml-auto flex items-center gap-2 text-xs text-neutral-500">
+        <div className="panel-solid anim-pop absolute bottom-[48px] left-2 w-[396px] max-w-[calc(100%-16px)] rounded-xl p-1.5">
+          <div className="flex items-center gap-2.5 px-3 pt-2 pb-2">
+            <b className="text-[14px]">歌单</b>
+            <span className="text-[11px]" style={{ color: 'var(--muted)' }}>{LOGIN_URLS[source].full} · 示例歌单，登录后同步</span>
+            <span className="ml-auto flex items-center gap-2 text-xs" style={{ color: 'var(--text-2)' }}>
               自动播放
               <button
                 title="播完自动下一首（汽水式续播）"
                 onClick={() => setPrefs((p) => ({ ...p, autoplay: !p.autoplay }))}
-                className={`relative h-[22px] w-[40px] rounded-full transition-colors ${prefs.autoplay ? 'bg-neutral-900' : 'bg-neutral-300'}`}
+                className="relative h-[24px] w-[42px] shrink-0 rounded-full transition-colors"
+                style={{ background: prefs.autoplay ? 'var(--accent)' : 'var(--border-strong)' }}
               >
-                <span className="absolute top-[3px] size-4 rounded-full bg-white shadow transition-all" style={{ left: prefs.autoplay ? 21 : 3 }} />
+                <span className="absolute top-[3px] size-[18px] rounded-full bg-white shadow transition-all" style={{ left: prefs.autoplay ? 21 : 3 }} />
               </button>
             </span>
           </div>
@@ -148,12 +133,17 @@ export default function MusicWidget(props: {
             {visibleSongs.map((s, i) => (
               <button
                 key={i}
-                onClick={() => { setIdx(i); setProgress(0); setPlaying(true) }}
-                className={`flex h-[38px] w-full items-center gap-3 rounded-[13px] px-3 text-left text-[13.5px] hover:bg-white/80 ${i === idx ? 'bg-white/90 font-semibold shadow-sm' : 'text-neutral-700'}`}
+                onClick={() => { setIdx(i); setProgress(0); start() }}
+                className="flex h-[38px] w-full items-center gap-3 rounded-lg px-3 text-left text-[13.5px]"
+                style={i === idx && started
+                  ? { background: 'var(--selected)', color: 'var(--text)', fontWeight: 600 }
+                  : { color: 'var(--text-2)' }}
+                onMouseEnter={(e) => { if (!(i === idx && started)) e.currentTarget.style.background = 'var(--hover)' }}
+                onMouseLeave={(e) => { e.currentTarget.style.background = i === idx && started ? 'var(--selected)' : 'transparent' }}
               >
-                <span className="mono w-5 shrink-0 text-[11.5px] text-neutral-400">{String(i + 1).padStart(2, '0')}</span>
-                <span className="min-w-0 flex-1 truncate">{s.title}<span className="ml-2 text-[11.5px] font-normal text-neutral-400">{s.artist}</span></span>
-                {i === idx && <span className={`eq ${playing ? 'playing' : ''}`}><i /><i /><i /></span>}
+                <span className="mono w-5 shrink-0 text-[11.5px]" style={{ color: 'var(--muted)' }}>{String(i + 1).padStart(2, '0')}</span>
+                <span className="min-w-0 flex-1 truncate">{s.title}<span className="ml-2 text-[11.5px] font-normal" style={{ color: 'var(--muted)' }}>{s.artist}</span></span>
+                {i === idx && started && <span className={`eq ${playing ? 'playing' : ''}`}><i /><i /><i /></span>}
                 <span
                   role="button"
                   title={prefs.liked.includes(i) ? '取消红心' : '红心收藏'}
@@ -164,79 +154,112 @@ export default function MusicWidget(props: {
                       liked: p.liked.includes(i) ? p.liked.filter((x) => x !== i) : [...p.liked, i],
                     }))
                   }}
-                  className={prefs.liked.includes(i) ? 'text-red-500' : 'text-neutral-300 hover:text-red-400'}
+                  className="flex size-8 shrink-0 items-center justify-center rounded-lg text-[15px]"
+                  style={{ color: prefs.liked.includes(i) ? '#e5484d' : 'var(--border-strong)' }}
                 >{prefs.liked.includes(i) ? '♥' : '♡'}</span>
               </button>
             ))}
           </div>
           <button
             onClick={() => setShowAll((v) => !v)}
-            className="mt-1 flex h-[34px] w-full items-center justify-center gap-1.5 border-t border-white/70 text-[12.5px] text-neutral-500 hover:text-neutral-900"
+            className="mt-1 flex h-8 w-full items-center justify-center gap-1.5 border-t text-[12.5px]"
+            style={{ borderColor: 'var(--border)', color: 'var(--text-2)' }}
           >
             {showAll ? '收回 5 首 ⌃' : '展开看 10 首 ⌄'}
           </button>
           <button
             onClick={() => openUrl(LOGIN_URLS[source].url, LOGIN_URLS[source].full)}
-            className="mb-1 w-full rounded-full bg-white/60 py-1.5 text-xs text-neutral-600 shadow-sm transition hover:bg-white"
+            className="mb-1 flex h-8 w-full items-center justify-center rounded-lg text-xs"
+            style={{ background: 'var(--hover)', color: 'var(--text-2)' }}
           >
             登录{LOGIN_URLS[source].full}（程序内新开标签打开网页版）
           </button>
         </div>
       )}
 
-      {/* 底部液态玻璃胶囊：只显歌词，悬停出控制 */}
+      {/* 底部状态栏：默认不开启，点播放才唱 */}
       <div
-        className="glass absolute bottom-[18px] left-1/2 flex h-[52px] w-[920px] max-w-[calc(100%-36px)] -translate-x-1/2 items-center gap-4 rounded-full px-[22px]"
+        className="absolute right-0 bottom-0 left-0 flex h-[40px] items-center gap-4 px-3.5"
+        style={{ background: 'var(--bg)', color: 'var(--text-2)' }}
         onMouseEnter={() => { if (hoverTimer.current) clearTimeout(hoverTimer.current); setHover(true) }}
         onMouseLeave={() => { hoverTimer.current = setTimeout(() => setHover(false), 180) }}
       >
-        <div className="absolute top-[-1px] left-[32px] h-[3px] rounded bg-neutral-900 transition-[width] duration-500 ease-linear"
-          style={{ width: `${progress * 32}%` }} />
+        {started && (
+          <div className="absolute top-0 left-0 h-[2.5px] transition-[width] duration-500 ease-linear"
+            style={{ width: `${progress * 100}%`, background: 'var(--accent)' }} />
+        )}
         <div className="flex shrink-0 items-center gap-2.5">
-          {cover(34, '50%')}
-          <span className="whitespace-nowrap">
-            <b className="text-[13.5px] font-semibold">{song.title}</b>
-            <small className="ml-1.5 text-xs text-neutral-500">{song.artist} · 示例</small>
-          </span>
+          <div className="flex size-6 shrink-0 items-center justify-center rounded-md text-[11px] text-white"
+            style={{
+              background: started
+                ? `conic-gradient(from 210deg, hsl(${song.hue} 85% 45%), #111 55%, hsl(${song.hue} 85% 45%))`
+                : 'var(--border-strong)',
+              filter: started && !playing ? 'grayscale(.8)' : 'none',
+            }}>♪</div>
+          {started ? (
+            <span className="whitespace-nowrap text-[12.5px]">
+              <b style={{ color: 'var(--text)' }}>{song.title}</b>
+              <small className="ml-1.5" style={{ color: 'var(--muted)' }}>{song.artist} · 示例</small>
+            </span>
+          ) : (
+            <span className="whitespace-nowrap text-[12.5px]">
+              <b style={{ color: 'var(--text)' }}>音乐未开启</b>
+              <small className="ml-1.5" style={{ color: 'var(--muted)' }}>默认不播放</small>
+            </span>
+          )}
         </div>
 
         <div className="relative min-w-0 flex-1">
-          <div
-            className="truncate text-center text-[15.5px] font-semibold tracking-wide transition-opacity duration-200"
-            style={{ opacity: hover ? 0.18 : 1 }}
-          >
-            {chars.map((c, i) => (
-              <span key={i} style={{ color: i < lit ? '#111' : 'rgba(17,17,17,.32)' }}>{c}</span>
-            ))}
-          </div>
-          {/* 悬停才出现的控制：汽水/网易云切换、喜欢、上一首、暂停、下一首 */}
-          <div
-            className="absolute inset-0 flex items-center justify-center gap-2.5 transition-opacity duration-200"
-            style={{ opacity: hover ? 1 : 0, pointerEvents: hover ? 'auto' : 'none' }}
-          >
-            <span className="flex gap-0.5 rounded-full bg-white/55 p-[3px] shadow-sm">
-              {(Object.keys(LOGIN_URLS) as Source[]).map((s) => (
-                <button
-                  key={s}
-                  onClick={() => setPrefs((p) => ({ ...p, source: s }))}
-                  className={`rounded-full px-3 py-1 text-xs ${source === s ? 'bg-neutral-900 font-semibold text-white' : 'text-neutral-500'}`}
-                >{LOGIN_URLS[s].label}</button>
-              ))}
-            </span>
-            {ctl(liked ? '♥' : '♡', toggleLike, liked ? '取消红心收藏' : '红心收藏')}
-            {ctl('⏮', prev, '上一首')}
-            {ctl(playing ? '⏸' : '▶', () => setPlaying(!playing), playing ? '暂停' : '播放', true)}
-            {ctl('⏭', () => next(), '下一首')}
-          </div>
+          {!started ? (
+            <div className="truncate text-center text-[13px]" style={{ color: 'var(--muted)' }}>
+              点右边播放按钮才开始唱歌，歌词显示在这里
+            </div>
+          ) : (
+            <>
+              <div className="truncate text-center text-[13.5px] font-semibold tracking-wide transition-opacity duration-200"
+                style={{ opacity: hover ? 0.15 : 1 }}>
+                {chars.map((c, i) => (
+                  <span key={i} style={{ color: i < lit ? 'var(--text)' : 'var(--muted)' }}>{c}</span>
+                ))}
+              </div>
+              <div className="absolute inset-0 flex items-center justify-center gap-1.5 transition-opacity duration-200"
+                style={{ opacity: hover ? 1 : 0, pointerEvents: hover ? 'auto' : 'none' }}>
+                <span className="flex gap-[2px] rounded-md p-[2px]" style={{ background: 'var(--hover)' }}>
+                  {(Object.keys(LOGIN_URLS) as Source[]).map((src) => (
+                    <button
+                      key={src}
+                      onClick={() => setPrefs((p) => ({ ...p, source: src }))}
+                      className="flex h-8 items-center justify-center rounded-[6px] px-3 text-xs"
+                      style={source === src
+                        ? { background: 'var(--panel-solid)', color: 'var(--text)', fontWeight: 600, boxShadow: '0 1px 3px rgba(20,26,38,.14)' }
+                        : { color: 'var(--muted)' }}
+                    >{LOGIN_URLS[src].label}</button>
+                  ))}
+                </span>
+                <button title={liked ? '取消红心收藏' : '红心收藏'} onClick={toggleLike} className="btn"
+                  style={{ color: liked ? '#e5484d' : undefined }}>{liked ? '♥' : '♡'}</button>
+                <button title="上一首" onClick={prev} className="btn">⏮</button>
+                <button title={playing ? '暂停' : '播放'} onClick={() => setPlaying(!playing)} className="btn primary">
+                  {playing ? '⏸' : '▶'}
+                </button>
+                <button title="下一首" onClick={() => next()} className="btn">⏭</button>
+              </div>
+            </>
+          )}
         </div>
 
-        <div className="flex shrink-0 items-center gap-3.5 text-neutral-600">
-          <span className={`eq ${playing ? 'playing' : ''}`}><i /><i /><i /></span>
+        <div className="flex shrink-0 items-center gap-2">
+          {started && <span className={`eq ${playing ? 'playing' : ''}`}><i /><i /><i /></span>}
+          {!started && (
+            <button title="开启音乐并播放" onClick={start} className="btn primary">▶</button>
+          )}
           <button
             title={playlistOpen ? '收起歌单' : '歌单'}
             onClick={() => { setPlaylistOpen((v) => !v); setShowAll(false) }}
-            className="text-[15px] hover:text-neutral-900"
-          >{playlistOpen ? '⌄' : '☰'}</button>
+            className={`btn ${playlistOpen ? 'on' : ''}`}
+            style={{ width: 'auto', padding: '0 10px', gap: 6, fontSize: 12.5 }}
+          >☰ 歌单</button>
+          {started && <span className="mono text-[11.5px]" style={{ color: 'var(--muted)' }}>{fmt(curSec)} / {fmt(totalSec)}</span>}
         </div>
       </div>
     </div>

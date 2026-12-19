@@ -10,7 +10,9 @@ import './styles.css'
 
 // 浮层图层入口：搜索 / 书签 / 右上角 / 音乐，各是一个主窗口内的透明
 // 子 WebView（不是独立窗口），紧贴组件矩形浮在网页之上，不占布局、
-// 不缩小页面。组件本身是纯 props 组件，网页预览时主界面内嵌渲染同一套。
+// 不缩小页面。v0.1.5 视觉换 JetBrains New UI 岛屿风格：实色面板、
+// 细边框、全局按钮统一 32×32 图标居中。组件是纯 props，网页预览时
+// 主界面内嵌渲染同一套。
 
 export type ChromeCallbacks = {
   openSmart: (url: string, title?: string) => void
@@ -26,22 +28,25 @@ export type ChromeCallbacks = {
   reportHeight: (kind: string, height: number, wide?: boolean) => void
 }
 
-const glassStyle = (s: Settings) => ({
-  '--glass-alpha': String(0.62 + s.glassIntensity * 0.28),
-  '--anim-dur': `${0.38 / s.animSpeed}s`,
-} as React.CSSProperties)
 const animClass = (s: Settings) => (!s.macAnim ? 'no-anim' : s.reduceMotion ? 'reduce-motion' : '')
 
-// ---------- 搜索：仿 Mac 居中液态玻璃胶囊 + 玻璃建议下拉 ----------
+const Icon = ({ d, circle }: { d: string; circle?: boolean }) => (
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+    {circle && <circle cx="11" cy="11" r="7" />}
+    <path d={d} />
+  </svg>
+)
+
+// ---------- 搜索：JetBrains 工具栏式，Mac 普通灰放大镜 ----------
 export function SearchChrome(props: { state: ChromeState; cb: ChromeCallbacks }) {
   const { state, cb } = props
   const s = state.settings
   const [value, setValue] = useState('')
   const [focused, setFocused] = useState(false)
   const [sel, setSel] = useState(0)
+  const [canForward, setCanForward] = useState(false)
   const inputRef = useRef<HTMLInputElement>(null)
 
-  // 未编辑时跟随当前标签网址
   useEffect(() => { if (!focused) setValue(state.activeUrl) }, [state.activeUrl, focused])
 
   const suggestions = useMemo(() => {
@@ -79,7 +84,7 @@ export function SearchChrome(props: { state: ChromeState; cb: ChromeCallbacks })
 
   const open = focused && suggestions.length > 0
   useEffect(() => {
-    cb.reportHeight('search', open ? 72 + Math.min(360, suggestions.length * 52 + 16) : 72)
+    cb.reportHeight('search', open ? 50 + Math.min(360, suggestions.length * 44 + 16) : 50)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, suggestions.length])
   useEffect(() => { setSel(0) }, [value])
@@ -93,17 +98,32 @@ export function SearchChrome(props: { state: ChromeState; cb: ChromeCallbacks })
   }
 
   return (
-    <div className={`relative h-full w-full ${animClass(s)}`} style={glassStyle(s)}
+    <div data-theme={s.theme} className={`relative h-full w-full ${animClass(s)}`}
       onMouseEnter={() => cb.showBookmarks()}>
-      <div className="flex items-start gap-2 px-2 pt-[14px]">
-        <div className="flex shrink-0 gap-1.5 pt-[5px]">
-          {([['‹', 'back', '后退'], ['›', 'forward', '前进'], ['↻', 'reload', '刷新']] as const).map(([g, a, t]) => (
-            <button key={a} title={t} onClick={() => cb.history(a)}
-              className="glass flex size-9 items-center justify-center rounded-full text-[15px] text-neutral-600 hover:text-neutral-900">{g}</button>
-          ))}
+      <div className="flex h-[50px] items-center gap-2.5 px-1">
+        {/* 后退 / 前进 / 刷新：JetBrains 分组按钮，与搜索框同高居中 */}
+        <div className="flex h-9 shrink-0 items-center gap-[1px] rounded-[9px] border p-[2px]"
+          style={{ background: 'var(--panel)', borderColor: 'var(--border)' }}>
+          <button title="后退" className="btn" style={{ width: 36 }}
+            onClick={() => { setCanForward(true); cb.history('back') }}>
+            <Icon d="M14.5 5.5 8 12l6.5 6.5" />
+          </button>
+          <button title="前进" className={`btn ${canForward ? '' : 'off'}`} style={{ width: 36 }}
+            disabled={!canForward}
+            onClick={() => cb.history('forward')}>
+            <Icon d="m9.5 5.5 6.5 6.5-6.5 6.5" />
+          </button>
+          <span className="mx-[1px] h-5 w-px shrink-0" style={{ background: 'var(--border)' }} />
+          <button title="刷新" className="btn" style={{ width: 36 }}
+            onClick={() => cb.history('reload')}>
+            <Icon d="M20 12a8 8 0 1 1-2.34-5.66M20 3v4h-4" />
+          </button>
         </div>
-        <div className="glass flex h-[46px] min-w-0 flex-1 items-center gap-2.5 rounded-full pr-2 pl-5">
-          <span className="shrink-0 text-[17px] text-neutral-400">⌕</span>
+        <div className="flex h-10 min-w-0 flex-1 items-center gap-1 rounded-lg border pr-1 pl-1 shadow-sm"
+          style={{ background: 'var(--panel-solid)', borderColor: 'var(--border-strong)' }}>
+          <button title="搜索" className="btn" style={{ color: 'var(--muted)' }} onClick={() => submit()}>
+            <Icon circle d="m20 20-3.8-3.8" />
+          </button>
           <input
             ref={inputRef}
             value={value}
@@ -117,12 +137,16 @@ export function SearchChrome(props: { state: ChromeState; cb: ChromeCallbacks })
               else if (e.key === 'Escape') { setFocused(false); inputRef.current?.blur() }
             }}
             placeholder="搜索或输入网址"
-            className="mono min-w-0 flex-1 bg-transparent text-[15px] outline-none placeholder:font-sans placeholder:text-neutral-400"
+            className="mono min-w-0 flex-1 bg-transparent text-[13.5px] outline-none"
+            style={{ color: 'var(--text)' }}
           />
-          <span className="flex shrink-0 gap-0.5 rounded-full bg-white/55 p-[3px] shadow-sm">
+          <span className="flex shrink-0 gap-[2px] rounded-md p-[2px]" style={{ background: 'var(--bg)' }}>
             {([['google', 'Google'], ['bing', 'Bing']] as const).map(([k, label]) => (
               <button key={k} onClick={() => cb.updateSettings({ engine: k })}
-                className={`rounded-full px-3.5 py-1 text-[12.5px] ${s.engine === k ? 'bg-neutral-900 font-semibold text-white' : 'text-neutral-500 hover:text-neutral-900'}`}>
+                className="flex h-8 items-center justify-center rounded-[6px] px-3.5 text-[12.5px]"
+                style={s.engine === k
+                  ? { background: 'var(--panel-solid)', color: 'var(--text)', fontWeight: 600, boxShadow: '0 1px 3px rgba(20,26,38,.14)' }
+                  : { color: 'var(--muted)' }}>
                 {label}
               </button>
             ))}
@@ -131,22 +155,27 @@ export function SearchChrome(props: { state: ChromeState; cb: ChromeCallbacks })
       </div>
 
       {open && (
-        <div className="glass-strong anim-pop absolute top-[68px] right-2 left-[122px] rounded-[24px] p-2">
+        <div className="panel-solid anim-pop absolute top-[54px] right-1 left-[124px] rounded-xl p-1.5">
           {suggestions.map((it, i) => (
             <button
               key={i}
               onMouseDown={(e) => { e.preventDefault(); submit(it.url, it.title) }}
               onMouseEnter={() => setSel(i)}
-              className={`flex w-full items-center gap-3 rounded-2xl px-3.5 py-2.5 text-left text-[14.5px] ${i === sel ? 'bg-white/90 font-semibold shadow-sm' : 'text-neutral-700'}`}
+              className="flex h-10 w-full items-center gap-3 rounded-lg px-3 text-left text-[13.5px]"
+              style={i === sel
+                ? { background: 'var(--selected)', color: 'var(--text)', fontWeight: 600 }
+                : { color: 'var(--text-2)' }}
             >
               {it.kind === '书签' || it.kind === '最近打开' || it.kind === '直达'
-                ? <Favicon url={it.url} size={20} />
-                : <span className="flex size-5 shrink-0 items-center justify-center text-neutral-400">⌕</span>}
+                ? <Favicon url={it.url} size={18} />
+                : <span className="flex size-[18px] shrink-0 items-center justify-center" style={{ color: 'var(--muted)' }}>
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.8-3.8" /></svg>
+                  </span>}
               <span className="min-w-0 flex-1 truncate">
                 {it.title}
-                {it.sub && <small className="ml-2 text-xs font-normal text-neutral-400">{it.sub}</small>}
+                {it.sub && <small className="ml-2 text-xs font-normal" style={{ color: 'var(--muted)' }}>{it.sub}</small>}
               </span>
-              <span className="shrink-0 text-[11.5px] text-neutral-400">{i === sel ? '↵ 打开' : it.kind}</span>
+              <span className="shrink-0 text-[11.5px]" style={{ color: 'var(--muted)' }}>{i === sel ? '↵ 打开' : it.kind}</span>
             </button>
           ))}
         </div>
@@ -155,7 +184,7 @@ export function SearchChrome(props: { state: ChromeState; cb: ChromeCallbacks })
   )
 }
 
-// ---------- 书签：单行切换，显示时拉开整行玻璃带 ----------
+// ---------- 书签：单行切换，JetBrains 实色行 ----------
 export function BookmarkChrome(props: { state: ChromeState; cb: ChromeCallbacks }) {
   const { state, cb } = props
   const s = state.settings
@@ -168,7 +197,7 @@ export function BookmarkChrome(props: { state: ChromeState; cb: ChromeCallbacks 
     ? Math.min(460, openFolder.node.children.length * 38 + 20)
     : 0
   useEffect(() => {
-    cb.reportHeight('bookmark', openFolder ? 72 + menuHeight : 72)
+    cb.reportHeight('bookmark', openFolder ? 46 + menuHeight : 42)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [openFolder, menuHeight])
 
@@ -187,21 +216,23 @@ export function BookmarkChrome(props: { state: ChromeState; cb: ChromeCallbacks 
     cb.hideBookmarks()
   }
 
-  // 文件夹玻璃下拉：真实图标+标题、悬停高亮、滚动、子文件夹飞出
   const menu = (items: BmNode[]): React.ReactNode => (
-    <div className="glass-strong scroll-thin max-h-[460px] w-[340px] overflow-y-auto rounded-[20px] p-1.5">
-      {items.length === 0 && <div className="px-4 py-2.5 text-[13px] text-neutral-400">这个文件夹是空的</div>}
+    <div className="panel-solid scroll-thin max-h-[460px] w-[340px] overflow-y-auto rounded-xl p-1.5">
+      {items.length === 0 && <div className="px-3 py-2.5 text-[13px]" style={{ color: 'var(--muted)' }}>这个文件夹是空的</div>}
       {items.map((n, i) => (
         <div key={i} className="group/sub relative">
           <button
             onClick={() => { if (!n.children) openBookmark(n) }}
-            className="flex w-full items-center gap-2.5 rounded-[13px] px-3.5 py-2 text-left text-[13.5px] text-neutral-800 hover:bg-white/90 active:bg-white"
+            className="flex h-9 w-full items-center gap-2.5 rounded-lg px-3 text-left text-[13.5px]"
+            style={{ color: 'var(--text-2)' }}
+            onMouseEnter={(e) => { e.currentTarget.style.background = 'var(--hover)' }}
+            onMouseLeave={(e) => { e.currentTarget.style.background = 'transparent' }}
           >
             {n.children
               ? <span className="shrink-0 text-[15px] leading-none">📁</span>
               : <Favicon url={n.url} size={16} />}
             <span className="min-w-0 flex-1 truncate">{n.name}</span>
-            {n.children && <span className="shrink-0 text-[11px] text-neutral-400">›</span>}
+            {n.children && <span className="shrink-0 text-[11px]" style={{ color: 'var(--muted)' }}>›</span>}
           </button>
           {n.children && (
             <div className="invisible absolute top-0 left-full z-10 pl-1.5 opacity-0 transition-opacity group-hover/sub:visible group-hover/sub:opacity-100">
@@ -214,10 +245,11 @@ export function BookmarkChrome(props: { state: ChromeState; cb: ChromeCallbacks 
   )
 
   return (
-    <div className={`relative h-full w-full ${animClass(s)}`} style={glassStyle(s)}>
+    <div data-theme={s.theme} className={`relative h-full w-full ${animClass(s)}`}>
       <div
         ref={stripRef}
-        className="glass anim-bm-open absolute top-[8px] right-0 left-0 flex h-[52px] items-center gap-1 rounded-full pr-4 pl-[7px]"
+        className="anim-fade absolute top-0 right-0 left-0 flex h-[42px] items-center gap-1 border-b px-2"
+        style={{ background: 'var(--panel)', borderColor: 'var(--border)', borderRadius: '12px 12px 0 0' }}
         onMouseLeave={() => { if (!openFolder) cb.hideBookmarks() }}
       >
         <button
@@ -226,15 +258,19 @@ export function BookmarkChrome(props: { state: ChromeState; cb: ChromeCallbacks 
             setOpenFolder(null)
             cb.updateSettings({ bookmarkSource: source === 'google' ? 'microsoft' : 'google' })
           }}
-          className="relative flex size-[38px] shrink-0 items-center justify-center rounded-full border border-white/95 bg-white/90 text-[16px] font-extrabold shadow-md"
-          style={{ color: source === 'google' ? '#4285f4' : '#00a4ef' }}
+          className="btn relative border text-[15px] font-extrabold"
+          style={{
+            background: 'var(--panel-solid)', borderColor: 'var(--border)',
+            color: source === 'google' ? '#4285f4' : '#00a4ef',
+          }}
         >
           {source === 'google' ? 'G' : 'M'}
-          <span className="absolute -right-1 -bottom-1 flex size-4 items-center justify-center rounded-full bg-neutral-900 text-[9px] text-white">⇄</span>
+          <span className="absolute -right-1 -bottom-1 flex size-[14px] items-center justify-center rounded-full text-[8px] text-white"
+            style={{ background: 'var(--accent)' }}>⇄</span>
         </button>
-        <div key={source} className="anim-bm-items no-scrollbar flex min-w-0 flex-1 items-center gap-1 overflow-x-auto whitespace-nowrap">
+        <div key={source} className="no-scrollbar flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto whitespace-nowrap">
           {nodes.length === 0 && (
-            <span className="px-3 text-[13px] text-neutral-400">
+            <span className="px-3 text-[13px]" style={{ color: 'var(--muted)' }}>
               {state.bookmarks ? `没有读到 ${source === 'google' ? 'Google' : 'Microsoft'} 收藏（见设置说明）` : '正在读取收藏…'}
             </span>
           )}
@@ -249,19 +285,24 @@ export function BookmarkChrome(props: { state: ChromeState; cb: ChromeCallbacks 
                 const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
                 setOpenFolder({ key, node: n, x: rect.left - (strip?.left || 0) })
               }}
-              className={`flex shrink-0 items-center gap-1.5 rounded-full px-3 py-[7px] text-[13.5px] text-neutral-700 hover:bg-white/90 hover:font-semibold hover:shadow-sm active:bg-white ${openFolder?.key === `${source}-${i}` ? 'bg-white/95 font-bold text-neutral-900 shadow-sm' : ''}`}
+              className="flex h-8 shrink-0 items-center gap-1.5 rounded-md px-2.5 text-[13px]"
+              style={openFolder?.key === `${source}-${i}`
+                ? { background: 'var(--hover)', color: 'var(--text)', fontWeight: 600 }
+                : { color: 'var(--text-2)' }}
+              onMouseEnter={(e) => { e.currentTarget.style.background = 'var(--hover)' }}
+              onMouseLeave={(e) => { e.currentTarget.style.background = openFolder?.key === `${source}-${i}` ? 'var(--hover)' : 'transparent' }}
             >
               {n.children
                 ? <span className="text-[14px] leading-none">📁</span>
                 : <Favicon url={n.url} size={16} />}
               {n.name}
-              {n.children && <span className="text-[10px] text-neutral-400">⌄</span>}
+              {n.children && <span className="text-[10px]" style={{ color: 'var(--muted)' }}>⌄</span>}
             </button>
           ))}
         </div>
       </div>
       {openFolder?.node.children && (
-        <div className="anim-pop absolute top-[66px] z-10"
+        <div className="anim-pop absolute top-[46px] z-10"
           style={{ left: Math.max(0, Math.min(openFolder.x, window.innerWidth - 700)) }}>
           {menu(openFolder.node.children)}
         </div>
@@ -277,16 +318,16 @@ export function CornerChrome(props: { state: ChromeState; cb: ChromeCallbacks })
   const notif = state.notif
 
   useEffect(() => {
-    cb.reportHeight('corner', notif && s.notifPos !== 'off' ? 280 : 72)
+    cb.reportHeight('corner', notif && s.notifPos !== 'off' ? 280 : 50)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [notif, s.notifPos])
 
   return (
-    <div className={`relative h-full w-full ${animClass(s)}`} style={glassStyle(s)}
+    <div data-theme={s.theme} className={`relative h-full w-full ${animClass(s)}`}
       onMouseEnter={() => cb.showBookmarks()}>
-      <div className="flex items-start justify-end gap-2.5 px-2 pt-[14px]">
+      <div className="flex h-[50px] items-center justify-end gap-2 px-1">
         {s.winBtnPos === 'right' && (
-          <div className="flex shrink-0 items-center gap-2 pt-[5px]">
+          <div className="flex shrink-0 items-center gap-2">
             {s.winBtnStyle === 'mac'
               ? ([['#ff5f57', '✕', 'close'], ['#febc2e', '−', 'min'], ['#28c840', '＋', 'max']] as const).map(([c, g, a]) => (
                 <button key={a} onClick={() => cb.winAction(a)}
@@ -295,44 +336,54 @@ export function CornerChrome(props: { state: ChromeState; cb: ChromeCallbacks })
               ))
               : ([['─', 'min'], ['▢', 'max'], ['✕', 'close']] as const).map(([g, a]) => (
                 <button key={a} onClick={() => cb.winAction(a)}
-                  className={`glass flex h-9 w-11 items-center justify-center rounded-full text-[13px] text-neutral-600 ${a === 'close' ? 'hover:bg-red-500 hover:text-white' : ''}`}>{g}</button>
+                  className={`btn ${a === 'close' ? 'danger' : ''}`} style={{ width: 44 }}>{g}</button>
               ))}
           </div>
         )}
         <button
           title={s.bookmarkPinned ? '书签行已固定，点击取消固定' : '固定书签行（标签）'}
           onClick={cb.togglePin}
-          className={`flex size-[46px] shrink-0 items-center justify-center rounded-full transition-colors ${s.bookmarkPinned ? 'bg-neutral-900 text-white shadow-lg' : 'glass text-neutral-600 hover:text-neutral-900'}`}
+          className="btn border"
+          style={s.bookmarkPinned
+            ? { background: 'var(--text)', color: 'var(--panel-solid)', borderColor: 'var(--text)' }
+            : { background: 'var(--panel)', borderColor: 'var(--border)' }}
         >
-          <svg width="18" height="18" viewBox="0 0 24 24" fill={s.bookmarkPinned ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill={s.bookmarkPinned ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round">
             <path d="M12.6 2.6 21.4 11.4a2 2 0 0 1 0 2.8l-7.2 7.2a2 2 0 0 1-2.8 0L2.6 12.6A2 2 0 0 1 2 11.2V4a2 2 0 0 1 2-2h7.2a2 2 0 0 1 1.4.6Z" />
-            <circle cx="7.5" cy="7.5" r="1.6" fill={s.bookmarkPinned ? '#111' : 'currentColor'} stroke="none" />
+            <circle cx="7.5" cy="7.5" r="1.6" fill={s.bookmarkPinned ? 'var(--text)' : 'currentColor'} stroke="none" />
           </svg>
         </button>
         <button
           onClick={() => cb.openSettings('账号与同步')}
           title="账号（登录后自动获取头像和名字，待真机验证）"
-          className="glass flex shrink-0 items-center gap-2.5 rounded-full py-[6px] pr-4 pl-[6px]"
+          className="flex h-8 shrink-0 items-center gap-2 rounded-lg px-2"
+          style={{ color: 'var(--text-2)' }}
+          onMouseEnter={(e) => { e.currentTarget.style.background = 'var(--hover)' }}
+          onMouseLeave={(e) => { e.currentTarget.style.background = 'transparent' }}
         >
-          <span className="relative flex size-[34px] items-center justify-center rounded-full bg-neutral-200 text-xs text-neutral-500">
+          <span className="relative flex size-[26px] items-center justify-center rounded-full text-xs"
+            style={{ background: 'var(--border)', color: 'var(--muted)' }}>
             ?
-            <span className="absolute -right-[3px] -bottom-[3px] flex size-[14px] items-center justify-center rounded-full bg-white text-[9px] font-extrabold text-[#4285f4] shadow">G</span>
+            <span className="absolute -right-[3px] -bottom-[3px] flex size-[13px] items-center justify-center rounded-full text-[8px] font-extrabold text-[#4285f4] shadow"
+              style={{ background: 'var(--panel-solid)' }}>G</span>
           </span>
-          {s.showAccountName && <b className="text-[13.5px] font-medium text-neutral-500">未登录</b>}
+          {s.showAccountName && <b className="text-[13px] font-medium" style={{ color: 'var(--muted)' }}>未登录</b>}
         </button>
       </div>
 
       {notif && s.notifPos !== 'off' && (
-        <div className="glass-strong anim-notif absolute top-[72px] right-2 w-[360px] max-w-[calc(100%-16px)] rounded-[22px] p-5">
-          <div className="flex items-center gap-2 text-xs tracking-wider text-neutral-400">
+        <div className="panel-solid anim-notif absolute top-[54px] right-1 w-[360px] max-w-[calc(100%-8px)] rounded-xl p-4">
+          <div className="flex items-center gap-2 text-xs tracking-wider" style={{ color: 'var(--muted)' }}>
             <span className="font-bold text-red-500">M</span>新邮件
-            <button className="ml-auto text-neutral-300 hover:text-neutral-700" onClick={cb.closeNotif}>×</button>
+            <button className="btn ml-auto" onClick={cb.closeNotif}>×</button>
           </div>
-          <div className="mt-2 font-semibold">{notif.title}</div>
-          <p className="mt-1 text-sm leading-relaxed text-neutral-500">{notif.body}</p>
+          <div className="mt-1 font-semibold">{notif.title}</div>
+          <p className="mt-1 text-sm leading-relaxed" style={{ color: 'var(--muted)' }}>{notif.body}</p>
           <div className="mt-3.5 flex gap-2">
-            <button className="rounded-full bg-neutral-900 px-5 py-1.5 text-sm font-semibold text-white" onClick={cb.closeNotif}>打开</button>
-            <button className="rounded-full border border-neutral-200 bg-white/70 px-5 py-1.5 text-sm" onClick={cb.closeNotif}>忽略</button>
+            <button className="flex h-8 items-center rounded-lg px-4 text-sm font-semibold"
+              style={{ background: 'var(--text)', color: 'var(--panel-solid)' }} onClick={cb.closeNotif}>打开</button>
+            <button className="flex h-8 items-center rounded-lg border px-4 text-sm"
+              style={{ borderColor: 'var(--border)', color: 'var(--text-2)' }} onClick={cb.closeNotif}>忽略</button>
           </div>
         </div>
       )}
@@ -380,7 +431,7 @@ function ChromeLayer({ kind }: { kind: string }) {
   if (kind === 'bookmark') return <BookmarkChrome state={state} cb={cb} />
   if (kind === 'corner') return <CornerChrome state={state} cb={cb} />
   return (
-    <div className={animClass(state.settings)} style={{ ...glassStyle(state.settings), height: '100%' }}>
+    <div data-theme={state.settings.theme} className={animClass(state.settings)} style={{ height: '100%' }}>
       <MusicWidget
         settings={state.settings}
         openUrl={(url, title) => cb.openNew(url, title)}
