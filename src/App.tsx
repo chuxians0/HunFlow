@@ -1,16 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  emitTo, inTauri, invoke, loadSettings, saveSettings,
-  type Bookmarks, type ChromeState, type Settings, type Tab,
+  allSongs, emitTo, inTauri, invoke, loadMusic, loadSettings, resolveQishuiShare,
+  saveMusic, saveSettings,
+  type Bookmarks, type ChromeState, type MusicAction, type MusicState,
+  type Settings, type Song, type Tab,
 } from './shared'
 import { Favicon, hostOf } from './Favicon'
 import { BookmarkChrome, CornerChrome, SearchChrome, type ChromeCallbacks } from './chrome'
-import MusicWidget from './MusicWidget'
+import { MusicBar, PlaylistPanel } from './MusicWidget'
 
-// v0.1.5 JetBrains New UI 岛屿风格（浩平否掉 v0.1.4 液态玻璃）：
-// 灰底 + 白色/浅灰圆角岛面板 + 细边框，实色无玻璃。工具栏/左侧标签岛/
-// 主面板岛/底部状态栏；搜索/书签/右上角/音乐仍是主窗口内透明子图层
-// （v0.1.4 稳定架构，无独立悬浮窗），书签行浮层显示不缩小页面。
+// v0.1.6：修点歌单闪一下（歌单拆独立固定尺寸图层，只显隐不缩放）、
+// 汽水分享链接导入真实播放、登录/音乐页只开一个标签不重复。
+// JetBrains 岛屿风格与子图层稳定架构保留。
 
 const uid = () => Math.random().toString(36).slice(2, 9)
 const blankTab = (): Tab => ({ id: uid(), title: '新标签页', url: '', pinned: false })
@@ -35,11 +36,36 @@ export default function App() {
   const [notif, setNotif] = useState<null | { title: string; body: string }>(null)
   const [navError, setNavError] = useState<string | null>(null)
   const [stage, setStage] = useState({ x: 246, y: 14, w: 800, h: 600 })
-  const [heights, setHeights] = useState<Record<string, number>>({ search: 50, bookmark: 42, corner: 50, music: 40 })
+  const [heights, setHeights] = useState<Record<string, number>>({ search: 50, bookmark: 42, corner: 50 })
   const [rootSize, setRootSize] = useState({ w: 1440, h: 900 })
   const [sidebarHover, setSidebarHover] = useState(false)
+  const [music, setMusic] = useState<MusicState>(() => {
+    const m = loadMusic()
+    const q = new URLSearchParams(location.search)
+    if (q.has('music-playing')) { m.started = true; m.playing = true }
+    return m
+  })
+  const [playlistOpen, setPlaylistOpen] = useState(
+    () => new URLSearchParams(location.search).has('music-playlist'))
+  const musicRef = useRef(music)
+  musicRef.current = music
+  // 书签自动隐藏：悬停顶部滑出，离开顶部区域限时收回。
+  // 旧版只靠书签条 mouseLeave 收回，鼠标从顶部移到侧栏/网页时
+  // 书签条收不到 leave，bmOpen 卡住常驻遮挡网页——这是根因。
+  const bmTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const showBookmarksTemp = useCallback(() => {
+    if (bmTimer.current) clearTimeout(bmTimer.current)
+    setBmOpen(true)
+    bmTimer.current = setTimeout(() => setBmOpen(false), 2600)
+  }, [])
+  const keepBookmarks = useCallback(() => {
+    if (bmTimer.current) clearTimeout(bmTimer.current)
+  }, [])
+  const hideBookmarksNow = useCallback(() => {
+    if (bmTimer.current) clearTimeout(bmTimer.current)
+    setBmOpen(false)
+  }, [])
   const rootRef = useRef<HTMLDivElement>(null)
-  const [musicWide, setMusicWide] = useState(false)
   const stageRef = useRef<HTMLDivElement>(null)
   const active = tabs.find((t) => t.id === activeId) || tabs[0]
   const isBlank = !active?.url
@@ -53,6 +79,7 @@ export default function App() {
   }, [])
 
   useEffect(() => { localStorage.setItem('hunflow-tabs', JSON.stringify(tabs)) }, [tabs])
+  useEffect(() => { saveMusic(music) }, [music])
 
   useEffect(() => {
     if (!inTauri) {
@@ -108,11 +135,163 @@ export default function App() {
     else openInNewTab(url, title)
   }, [active, navigate, openInNewTab])
 
+  // 登录/音乐页只开一个标签：已有同页标签就切换过去，不重复开
+  // （修多次点登录开出一排重复汽水标签）。
+  const uniqueKey = (url: string) => {
+    try {
+      const u = new URL(url)
+      const track = u.searchParams.get('track_id')
+      return u.hostname + u.pathname.replace(/\/$/, '') + (track ? `?track_id=${track}` : '')
+    } catch { return url }
+  }
+  const openUnique = useCallback((url: string, title?: string) => {
+    const key = uniqueKey(url)
+    const existing = tabs.find((t) => t.url && uniqueKey(t.url) === key)
+    if (existing) {
+      setActiveId(existing.id)
+      setSettingsOpen(false)
+      if (existing.url !== url) navigate(existing.id, url, title)
+      else if (inTauri) invoke('content_navigate', { url }).catch(() => {})
+      return
+    }
+    if (!active?.url) navigate(active.id, url, title)
+    else openInNewTab(url, title)
+  }, [tabs, active, navigate, openInNewTab])
+
   const switchTab = useCallback((t: Tab) => {
     setActiveId(t.id)
     setSettingsOpen(false)
     if (t.url && inTauri) invoke('content_navigate', { url: t.url }).catch((e) => setNavError(`程序内打开失败：${e}`))
   }, [])
+
+  // 音乐动作：主界面持有状态，状态栏/歌单图层发动作过来。
+  // 导入歌曲播放前确保音频流新鲜（签名会过期，按分享链接重解析）。
+  const ensureAudio = useCallback(async (song: Song): Promise<Song> => {
+    if (song.demo) return song
+    if (song.neteaseId) {
+      if (song.audioUrl && song.resolvedAt && Date.now() - song.resolvedAt < 20 * 60 * 1000) return song
+      const fresh = await invoke<{ audioUrl: string | null; lyrics: Song['lyrics'] }>(
+        'netease_song', { id: song.neteaseId })
+      if (!fresh.audioUrl) throw new Error('netease-unplayable')
+      const merged = { ...song, audioUrl: fresh.audioUrl, lyrics: fresh.lyrics, resolvedAt: Date.now() }
+      setMusic((m) => ({
+        ...m,
+        neteaseSongs: m.neteaseSongs.map((x) => (x.id === song.id ? merged : x)),
+      }))
+      return merged
+    }
+    if (!song.shareUrl) return song
+    if (song.audioUrl && song.resolvedAt && Date.now() - song.resolvedAt < 2 * 3600 * 1000) return song
+    const fresh = await resolveQishuiShare(song.shareUrl)
+    setMusic((m) => ({
+      ...m,
+      imported: m.imported.map((x) => (x.id === song.id ? { ...x, ...fresh, id: x.id } : x)),
+    }))
+    return { ...song, ...fresh, id: song.id }
+  }, [])
+
+  type NeteaseSyncResult = {
+    loggedIn: boolean; nickname: string
+    playlists: MusicState['neteasePlaylists']
+    playlistId: number; songs: Song[]
+  }
+  const syncNetease = useCallback(async (playlistId?: number) => {
+    if (!inTauri) return
+    setMusic((m) => ({ ...m, neteaseSyncing: true, neteaseError: null }))
+    try {
+      const r = await invoke<NeteaseSyncResult>('netease_sync', {
+        playlistId: playlistId ?? (musicRef.current.neteasePlaylistId || null),
+      })
+      setMusic((m) => ({
+        ...m,
+        neteaseSyncing: false,
+        neteaseLoggedIn: r.loggedIn,
+        neteaseNickname: r.nickname,
+        neteasePlaylists: r.playlists,
+        neteasePlaylistId: r.playlistId,
+        neteaseSongs: r.songs,
+        neteaseError: r.loggedIn ? null : '还没检测到网易云登录，在程序里登录网易云后会自动同步。',
+      }))
+    } catch (e) {
+      setMusic((m) => ({
+        ...m, neteaseSyncing: false,
+        neteaseError: `网易云同步失败：${e}。歌单保留上次同步结果，不用示例冒充。`,
+      }))
+    }
+  }, [])
+  // 启动自动检测登录并同步；之后在程序内打开网易云页也触发
+  useEffect(() => { syncNetease() }, [syncNetease])
+
+  const musicAct = useCallback(async (a: MusicAction) => {
+    const m = musicRef.current
+    const songs = allSongs(m)
+    const playSong = async (song: Song | undefined) => {
+      if (!song) return
+      setMusic((prev) => ({ ...prev, started: true, playing: false, currentId: song.id, notice: null }))
+      try {
+        await ensureAudio(song)
+        setMusic((prev) => (prev.currentId === song.id ? { ...prev, playing: true } : prev))
+      } catch (e) {
+        setMusic((prev) => ({
+          ...prev, playing: false,
+          notice: String(e).includes('netease-unplayable')
+            ? '这首歌在网易云受版权/会员限制，拿不到播放地址，换一首试试。'
+            : '这首歌暂时解析不到播放地址，可打开分享页听，或重新导入。',
+        }))
+      }
+    }
+    switch (a.type) {
+      case 'play':
+        await playSong(a.id ? songs.find((x) => x.id === a.id) : songs.find((x) => x.id === m.currentId) || songs[0])
+        break
+      case 'toggle':
+        if (!m.started) await playSong(songs.find((x) => x.id === m.currentId) || songs[0])
+        else if (m.playing) setMusic((prev) => ({ ...prev, playing: false }))
+        else await playSong(songs.find((x) => x.id === m.currentId) || songs[0])
+        break
+      case 'next': case 'prev': {
+        const i = Math.max(0, songs.findIndex((x) => x.id === m.currentId))
+        const n = songs[(i + (a.type === 'next' ? 1 : songs.length - 1)) % songs.length]
+        await playSong(n)
+        break
+      }
+      case 'ended':
+        if (m.autoplay) {
+          const i = Math.max(0, songs.findIndex((x) => x.id === m.currentId))
+          await playSong(songs[(i + 1) % songs.length])
+        } else setMusic((prev) => ({ ...prev, playing: false }))
+        break
+      case 'like':
+        setMusic((prev) => ({
+          ...prev,
+          liked: prev.liked.includes(a.id) ? prev.liked.filter((x) => x !== a.id) : [...prev.liked, a.id],
+        }))
+        break
+      case 'source': setMusic((prev) => ({ ...prev, source: a.source })); break
+      case 'autoplay': setMusic((prev) => ({ ...prev, autoplay: a.value })); break
+      case 'import':
+        setMusic((prev) => ({
+          ...prev,
+          imported: [a.song, ...prev.imported.filter((x) => x.id !== a.song.id)],
+          currentId: prev.started ? prev.currentId : a.song.id,
+        }))
+        break
+      case 'remove':
+        setMusic((prev) => ({
+          ...prev,
+          imported: prev.imported.filter((x) => x.id !== a.id),
+          liked: prev.liked.filter((x) => x !== a.id),
+        }))
+        break
+      case 'removeDemo': setMusic((prev) => ({ ...prev, demoRemoved: true })); break
+      case 'notice': setMusic((prev) => ({ ...prev, notice: a.notice, playing: a.notice ? false : prev.playing })); break
+      case 'neteaseSync': await syncNetease(); break
+      case 'neteaseSelect':
+        setMusic((prev) => ({ ...prev, neteasePlaylistId: a.playlistId }))
+        await syncNetease(a.playlistId)
+        break
+    }
+  }, [ensureAudio, syncNetease])
 
   const closeTab = (id: string) => {
     setTabs((ts) => {
@@ -146,7 +325,9 @@ export default function App() {
     activeUrl: active?.url || '',
     recent: tabs,
     notif,
-  }), [settings, bookmarks, active?.url, tabs, notif])
+    music,
+    playlistOpen,
+  }), [settings, bookmarks, active?.url, tabs, notif, music, playlistOpen])
 
   // 广播共享状态给四个浮层图层（去重，静止不重复发）
   const lastBroadcast = useRef('')
@@ -155,7 +336,7 @@ export default function App() {
     const json = JSON.stringify(chromeState)
     if (!force && json === lastBroadcast.current) return
     lastBroadcast.current = json
-    for (const label of ['search', 'bookmark', 'corner', 'music']) {
+    for (const label of ['search', 'bookmark', 'corner', 'music', 'playlist']) {
       emitTo(label, 'chrome-state', chromeState)
     }
   }, [chromeState])
@@ -184,10 +365,18 @@ export default function App() {
         x: rootSize.w - 308, y: 0,
         width: 300, height: heights.corner, visible: true,
       },
+      // 音乐状态栏高度恒定 40，永不缩放
       music: {
-        x: 0, y: rootSize.h - heights.music,
-        width: rootSize.w, height: heights.music,
+        x: 0, y: rootSize.h - 40,
+        width: rootSize.w, height: 40,
         visible: settings.musicEnabled,
+      },
+      // 歌单独立固定尺寸图层：开关只切 visible，位置/尺寸永不变，
+      // 不产生中间帧（修点歌单闪一下）
+      playlist: {
+        x: 0, y: rootSize.h - 40 - 460,
+        width: 428, height: 460,
+        visible: settings.musicEnabled && playlistOpen,
       },
     }
     const json = JSON.stringify(rects)
@@ -196,7 +385,7 @@ export default function App() {
     for (const [label, r] of Object.entries(rects)) {
       invoke('webview_set_bounds', { label, ...r }).catch(() => {})
     }
-  }, [stage, heights, rootSize, settingsOpen, active?.url, bookmarkVisible, settings.musicEnabled])
+  }, [stage, heights, rootSize, settingsOpen, active?.url, bookmarkVisible, settings.musicEnabled, playlistOpen])
 
   // 舞台尺寸跟踪
   useEffect(() => {
@@ -233,28 +422,42 @@ export default function App() {
       const { listen } = await import('@tauri-apps/api/event')
       uns.push(await listen<{ url: string }>('content-url', (e) => {
         setTabs((ts) => ts.map((t) => (t.id === activeId ? { ...t, url: e.payload.url } : t)))
+        if (/music\.163\.com/.test(e.payload.url)) {
+          // 登录后回到网易云页，自动同步真实歌单
+          setTimeout(() => syncNetease(), 1500)
+        }
       }))
       uns.push(await listen<{ title: string }>('content-title', (e) => {
         setTabs((ts) => ts.map((t) => (t.id === activeId && t.url ? { ...t, title: e.payload.title } : t)))
       }))
-      uns.push(await listen<{ url: string; title?: string }>('open-url', (e) => openInNewTab(e.payload.url, e.payload.title)))
+      uns.push(await listen<{ url: string; title?: string }>('open-url', (e) => {
+        // 登录类弹窗只开一个，其余链接新开标签
+        if (/accounts\.google\.com|login\.microsoftonline\.com|music\.163\.com|music\.douyin\.com/.test(e.payload.url)) {
+          openUnique(e.payload.url, e.payload.title)
+        } else openInNewTab(e.payload.url, e.payload.title)
+      }))
       uns.push(await listen('chrome-ready', () => broadcast(true)))
       uns.push(await listen<{ url: string; title?: string }>('chrome-open', (e) => openSmart(e.payload.url, e.payload.title)))
-      uns.push(await listen<{ url: string; title?: string }>('chrome-open-new', (e) => openInNewTab(e.payload.url, e.payload.title)))
+      uns.push(await listen<{ url: string; title?: string }>('chrome-open-new', (e) => openUnique(e.payload.url, e.payload.title)))
+      uns.push(await listen<MusicAction>('chrome-music', (e) => { musicAct(e.payload) }))
+      uns.push(await listen('chrome-playlist-toggle', () => setPlaylistOpen((v) => !v)))
+      uns.push(await listen('chrome-playlist-close', () => setPlaylistOpen(false)))
       uns.push(await listen<Partial<Settings>>('chrome-settings-patch', (e) => update(e.payload)))
       uns.push(await listen('chrome-toggle-pin', () => {
         update({ bookmarkPinned: !settings.bookmarkPinned })
-        if (!settings.bookmarkPinned) setBmOpen(true)
+        if (!settings.bookmarkPinned) keepBookmarks()
+        else hideBookmarksNow()
       }))
       uns.push(await listen<{ page: string }>('chrome-open-settings', (e) => {
         setSettingsPage(e.payload.page)
         setSettingsOpen(true)
       }))
       uns.push(await listen('chrome-bookmark-show', () => {
-        if (settings.bookmarkMode === 'auto') setBmOpen(true)
+        if (settings.bookmarkMode === 'auto' && !settings.bookmarkPinned) showBookmarksTemp()
       }))
+      uns.push(await listen('chrome-bookmark-keep', () => keepBookmarks()))
       uns.push(await listen('chrome-bookmark-hide', () => {
-        if (settings.bookmarkMode === 'auto' && !settings.bookmarkPinned && active?.url) setBmOpen(false)
+        if (settings.bookmarkMode === 'auto' && !settings.bookmarkPinned && active?.url) hideBookmarksNow()
       }))
       uns.push(await listen<{ action: string }>('chrome-history', (e) => {
         invoke('content_history', { action: e.payload.action }).catch(() => {})
@@ -263,11 +466,10 @@ export default function App() {
       uns.push(await listen('chrome-notif-close', () => setNotif(null)))
       uns.push(await listen<{ kind: string; height: number; wide: boolean }>('chrome-size', (e) => {
         setHeights((prev) => (prev[e.payload.kind] === e.payload.height ? prev : { ...prev, [e.payload.kind]: e.payload.height }))
-        if (e.payload.kind === 'music') setMusicWide(e.payload.wide)
       }))
     })()
     return () => uns.forEach((u) => u())
-  }, [activeId, active?.url, openInNewTab, openSmart, update, settings.bookmarkPinned, settings.bookmarkMode, broadcast, winAction])
+  }, [activeId, active?.url, openInNewTab, openSmart, openUnique, musicAct, syncNetease, update, settings.bookmarkPinned, settings.bookmarkMode, broadcast, winAction])
 
   // 主界面链接 / window.open 一律程序内新标签，绝不跳外部浏览器
   useEffect(() => {
@@ -290,7 +492,7 @@ export default function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') { setBmOpen(false); setNotif(null) }
+      if (e.key === 'Escape') { setBmOpen(false); setNotif(null); setPlaylistOpen(false) }
       if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'b') { e.preventDefault(); setBmOpen((v) => !v) }
       if (e.ctrlKey && e.key.toLowerCase() === 't') {
         e.preventDefault()
@@ -309,24 +511,28 @@ export default function App() {
 
   const cb: ChromeCallbacks = {
     openSmart,
-    openNew: openInNewTab,
+    openNew: openUnique,
     updateSettings: update,
     togglePin: () => {
       update({ bookmarkPinned: !settings.bookmarkPinned })
-      if (!settings.bookmarkPinned) setBmOpen(true)
+      if (!settings.bookmarkPinned) keepBookmarks()
+      else hideBookmarksNow()
     },
     openSettings: (page) => { setSettingsPage(page); setSettingsOpen(true) },
-    showBookmarks: () => { if (settings.bookmarkMode === 'auto') setBmOpen(true) },
+    showBookmarks: () => { if (settings.bookmarkMode === 'auto' && !settings.bookmarkPinned) showBookmarksTemp() },
+    keepBookmarks,
     hideBookmarks: () => {
-      if (settings.bookmarkMode === 'auto' && !settings.bookmarkPinned && active?.url) setBmOpen(false)
+      if (settings.bookmarkMode === 'auto' && !settings.bookmarkPinned && active?.url) hideBookmarksNow()
     },
     history: (action) => { if (inTauri) invoke('content_history', { action }).catch(() => {}) },
     winAction,
     closeNotif: () => setNotif(null),
-    reportHeight: (kind, height, wide) => {
+    reportHeight: (kind, height) => {
       setHeights((prev) => (prev[kind] === height ? prev : { ...prev, [kind]: height }))
-      if (kind === 'music') setMusicWide(!!wide)
     },
+    musicAct: (a) => { musicAct(a) },
+    togglePlaylist: () => setPlaylistOpen((v) => !v),
+    closePlaylist: () => setPlaylistOpen(false),
   }
 
   const animClass = !settings.macAnim ? 'no-anim' : settings.reduceMotion ? 'reduce-motion' : ''
@@ -400,7 +606,7 @@ export default function App() {
           if ((e.target as HTMLElement).closest('button, input')) return
           winAction('max')
         }}
-        onMouseEnter={() => { if (settings.bookmarkMode === 'auto' && !isBlank) setBmOpen(true) }}
+        onMouseEnter={() => { if (settings.bookmarkMode === 'auto' && !settings.bookmarkPinned && !isBlank) showBookmarksTemp() }}
       >
         {settings.winBtnPos === 'left' && winButtons}
         <div className="min-w-0 flex-1" />
@@ -477,7 +683,7 @@ export default function App() {
               <SettingsPage
                 settings={settings} update={update} page={settingsPage} setPage={setSettingsPage}
                 bookmarks={bookmarks}
-                openUrl={(url, title) => openInNewTab(url, title)}
+                openUrl={(url, title) => openUnique(url, title)}
                 previewNotif={() => {
                   setSettingsOpen(false)
                   setNotif({ title: '通知样式预览', body: '这是一条预览通知。真实邮件检测尚未接通，待真机验证。' })
@@ -517,10 +723,20 @@ export default function App() {
       {/* 底部状态栏：音乐子图层浮在这一行（默认不开启） */}
       <footer className="h-[40px] shrink-0" onMouseDown={dragWindow} />
       {!inTauri && settings.musicEnabled && (
-        <div className="absolute right-0 bottom-0 left-0 z-20" style={{ height: heights.music }}>
-          <MusicWidget settings={settings} openUrl={openInNewTab}
-            onLayout={(h, wide) => cb.reportHeight('music', h, wide)} />
-        </div>
+        <>
+          {playlistOpen && (
+            <div className="absolute bottom-[40px] left-0 z-20" style={{ width: 428, height: 460 }}>
+              <PlaylistPanel settings={settings} music={music} playlistOpen={playlistOpen}
+                act={cb.musicAct} togglePlaylist={cb.togglePlaylist}
+                closePlaylist={cb.closePlaylist} openUnique={openUnique} />
+            </div>
+          )}
+          <div className="absolute right-0 bottom-0 left-0 z-20" style={{ height: 40 }}>
+            <MusicBar settings={settings} music={music} playlistOpen={playlistOpen}
+              act={cb.musicAct} togglePlaylist={cb.togglePlaylist}
+              closePlaylist={cb.closePlaylist} openUnique={openUnique} />
+          </div>
+        </>
       )}
     </div>
   )
@@ -651,7 +867,7 @@ function SettingsPage(props: {
             </Row>
           </Card>
           <Card title="音乐">
-            <Row title="显示音乐状态栏" desc="底部状态栏，默认不开启、不自动播放，点播放才开始；歌单左侧面板 5 首、展开 10 首"><Switch on={s.musicEnabled} onChange={(v) => update({ musicEnabled: v })} /></Row>
+            <Row title="显示音乐状态栏" desc="底部状态栏，默认不开启、不自动播放，点播放才开始；歌单左侧面板 5 首、展开 10 首；汽水歌曲用分享链接导入真实播放"><Switch on={s.musicEnabled} onChange={(v) => update({ musicEnabled: v })} /></Row>
           </Card>
         </>}
 
@@ -719,7 +935,7 @@ function SettingsPage(props: {
 
         {page === '关于' && <>
           <Card title="混流 HunFlow" desc="JetBrains 岛屿风格的极简标签页软件：主面板访问资料，左侧标签，书签单行切换，音乐默认不开启。">
-            <Row title="版本"><span className="mono text-sm">v0.1.5</span></Row>
+            <Row title="版本"><span className="mono text-sm">v0.1.6</span></Row>
             <Row title="名字" desc="混流 HunFlow，以混屿的「混」起名"><span /></Row>
             <Row title="归属"><span className="text-sm">© 2026 混屿工作室 · chuxians</span></Row>
             <Row title="说明" desc="个人开源项目，完全免费。收费卖本工具的一律是骗子，请只从官方仓库下载。"><span /></Row>
