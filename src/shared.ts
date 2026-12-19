@@ -103,6 +103,8 @@ export type ChromeState = {
   activeUrl: string
   recent: Tab[]
   notif: { title: string; body: string } | null
+  music: MusicState
+  playlistOpen: boolean
 }
 
 export function toUrl(input: string, engine: Settings['engine']): string {
@@ -121,4 +123,183 @@ export function flattenBookmarks(nodes: BmNode[], path = ''): { name: string; ur
     if (n.children) out.push(...flattenBookmarks(n.children, path ? `${path} / ${n.name}` : n.name))
   }
   return out
+}
+
+// ---------- 音乐：状态由主界面持有，状态栏/歌单图层只渲染+发动作 ----------
+// v0.1.6：歌单拆成独立固定尺寸子图层，只显隐不缩放（修点歌单闪一下：
+// 旧版开关歌单时音乐图层高度 40↔480 且位置/尺寸分步调整，中间帧闪烁）。
+// 汽水没有网页听歌入口（music.douyin.com 是音乐人合作平台），真实歌曲
+// 走分享链接导入：解析分享页的歌名/歌手/封面/歌词/音频流，程序内播放。
+
+export type LyricLine = { startMs: number; endMs: number; text: string }
+export type Song = {
+  id: string
+  title: string
+  artist: string
+  cover?: string
+  duration?: number // 秒
+  lyrics?: LyricLine[]
+  audioUrl?: string // 签名流地址，会过期，播放前按 shareUrl 重解析
+  shareUrl?: string
+  trackId?: string
+  resolvedAt?: number
+  demo?: boolean
+  hue?: number
+  neteaseId?: number
+}
+export type MusicSource = 'qishui' | 'netease'
+export type NeteasePlaylist = { id: number; name: string; count: number; cover?: string; own: boolean }
+export type MusicState = {
+  started: boolean
+  playing: boolean
+  currentId: string
+  source: MusicSource
+  autoplay: boolean
+  liked: string[]
+  imported: Song[]
+  demoRemoved: boolean
+  notice: string | null
+  // 网易云真实歌单（程序内已登录会话同步）
+  neteaseLoggedIn: boolean
+  neteaseNickname: string
+  neteasePlaylists: NeteasePlaylist[]
+  neteasePlaylistId: number
+  neteaseSongs: Song[]
+  neteaseSyncing: boolean
+  neteaseError: string | null
+}
+export type MusicAction =
+  | { type: 'play'; id?: string }
+  | { type: 'toggle' }
+  | { type: 'next'; auto?: boolean }
+  | { type: 'prev' }
+  | { type: 'ended' }
+  | { type: 'like'; id: string }
+  | { type: 'source'; source: MusicSource }
+  | { type: 'autoplay'; value: boolean }
+  | { type: 'import'; song: Song }
+  | { type: 'remove'; id: string }
+  | { type: 'removeDemo' }
+  | { type: 'notice'; notice: string | null }
+  | { type: 'neteaseSync' }
+  | { type: 'neteaseSelect'; playlistId: number }
+
+export const DEMO_SONGS: Song[] = [
+  { id: 'demo-1', title: '示例歌曲一', artist: '示例歌手', hue: 205, demo: true, duration: 222, lyrics: [{ startMs: 0, endMs: 30000, text: '歌词逐字唱到哪里，就亮到哪里' }] },
+  { id: 'demo-2', title: '示例歌曲二', artist: '示例歌手', hue: 340, demo: true, duration: 222, lyrics: [{ startMs: 0, endMs: 30000, text: '换一首歌，封面和歌名一起切换' }] },
+  { id: 'demo-3', title: '示例歌曲三', artist: '示例歌手', hue: 38, demo: true, duration: 222, lyrics: [{ startMs: 0, endMs: 30000, text: '悬停状态栏，控制按钮才浮出来' }] },
+  { id: 'demo-4', title: '示例歌曲四', artist: '示例歌手', hue: 150, demo: true, duration: 222, lyrics: [{ startMs: 0, endMs: 30000, text: '红心收藏过的歌，会进我喜欢的歌单' }] },
+  { id: 'demo-5', title: '示例歌曲五', artist: '示例歌手', hue: 265, demo: true, duration: 222, lyrics: [{ startMs: 0, endMs: 30000, text: '自动播放开着，播完接着下一首' }] },
+  { id: 'demo-6', title: '示例歌曲六', artist: '示例歌手', hue: 190, demo: true, duration: 222, lyrics: [{ startMs: 0, endMs: 30000, text: '歌单默认五首，展开能看十首' }] },
+  { id: 'demo-7', title: '示例歌曲七', artist: '示例歌手', hue: 320, demo: true, duration: 222, lyrics: [{ startMs: 0, endMs: 30000, text: '汽水分享链接，粘贴就能导入' }] },
+  { id: 'demo-8', title: '示例歌曲八', artist: '示例歌手', hue: 95, demo: true, duration: 222, lyrics: [{ startMs: 0, endMs: 30000, text: '状态栏实色清楚，不占页面高度' }] },
+  { id: 'demo-9', title: '示例歌曲九', artist: '示例歌手', hue: 250, demo: true, duration: 222, lyrics: [{ startMs: 0, endMs: 30000, text: '默认不开启，点播放才开始唱' }] },
+  { id: 'demo-10', title: '示例歌曲十', artist: '示例歌手', hue: 15, demo: true, duration: 222, lyrics: [{ startMs: 0, endMs: 30000, text: '导入的歌和示例分开标注' }] },
+]
+
+export const allSongs = (m: MusicState): Song[] =>
+  m.source === 'netease' && m.neteaseSongs.length
+    ? m.neteaseSongs
+    : [...m.imported, ...(m.demoRemoved ? [] : DEMO_SONGS)]
+
+const MUSIC_KEY = 'hunflow-music-v2'
+export function loadMusic(): MusicState {
+  const base: MusicState = {
+    started: false, playing: false, currentId: 'demo-1', source: 'qishui',
+    autoplay: true, liked: [], imported: [], demoRemoved: false, notice: null,
+    neteaseLoggedIn: false, neteaseNickname: '', neteasePlaylists: [],
+    neteasePlaylistId: 0, neteaseSongs: [], neteaseSyncing: false, neteaseError: null,
+  }
+  try {
+    const p = JSON.parse(localStorage.getItem(MUSIC_KEY) || 'null')
+    if (p) {
+      return {
+        ...base,
+        currentId: typeof p.currentId === 'string' ? p.currentId : base.currentId,
+        source: p.source === 'netease' ? 'netease' : 'qishui',
+        autoplay: p.autoplay !== false,
+        liked: Array.isArray(p.liked) ? p.liked : [],
+        imported: Array.isArray(p.imported) ? p.imported : [],
+        demoRemoved: !!p.demoRemoved,
+        neteaseLoggedIn: !!p.neteaseLoggedIn,
+        neteaseNickname: p.neteaseNickname || '',
+        neteasePlaylists: Array.isArray(p.neteasePlaylists) ? p.neteasePlaylists : [],
+        neteasePlaylistId: p.neteasePlaylistId || 0,
+        neteaseSongs: Array.isArray(p.neteaseSongs) ? p.neteaseSongs : [],
+      }
+    }
+    // 迁移旧版偏好（自动播放/红心序号/来源）
+    const old = JSON.parse(localStorage.getItem('hunflow-music-prefs') || 'null')
+    if (old) {
+      base.autoplay = old.autoplay !== false
+      base.source = old.source === 'netease' ? 'netease' : 'qishui'
+      base.liked = (Array.isArray(old.liked) ? old.liked : []).map((i: number) => `demo-${i + 1}`)
+    }
+  } catch { /* ignore */ }
+  return base
+}
+export function saveMusic(m: MusicState) {
+  const { started: _s, playing: _p, notice: _n, neteaseSyncing: _y, neteaseError: _e, ...persist } = m
+  localStorage.setItem(MUSIC_KEY, JSON.stringify(persist))
+}
+
+// 从粘贴的分享文案里提取链接，如「《隐身刺客》@汽水音乐 https://qishui.douyin.com/s/xxxx/」
+export function extractShareUrl(text: string): string | null {
+  const m = text.match(/https?:\/\/[^\s，。；、"'）)]+/)
+  return m ? m[0] : null
+}
+
+// 解析汽水分享页 HTML（_ROUTER_DATA 里的 track 数据）。
+// 真机走 Rust 命令 fetch（无 CORS 问题），网页预览走 fetch + 本函数。
+export function parseQishuiHtml(html: string, shareUrl: string): Song {
+  const marker = '_ROUTER_DATA = '
+  const i = html.indexOf(marker)
+  if (i < 0) throw new Error('分享页里没找到歌曲数据，可能不是汽水歌曲分享链接')
+  const jsonText = html.slice(i + marker.length)
+  // JSON 后面还有其他脚本，逐字符找配平的结束位置
+  let depth = 0, inStr = false, esc = false, end = -1
+  for (let j = 0; j < jsonText.length; j++) {
+    const c = jsonText[j]
+    if (inStr) {
+      if (esc) esc = false
+      else if (c === '\\') esc = true
+      else if (c === '"') inStr = false
+    } else if (c === '"') inStr = true
+    else if (c === '{') depth++
+    else if (c === '}') { depth--; if (depth === 0) { end = j + 1; break } }
+  }
+  if (end < 0) throw new Error('分享页数据不完整')
+  const data = JSON.parse(jsonText.slice(0, end))
+  const aw = data?.loaderData?.track_page?.audioWithLyricsOption
+  if (!aw?.trackName) throw new Error('没解析到歌名，可能不是单曲分享链接（歌单链接暂不支持）')
+  const sentences = aw.lyrics?.sentences || []
+  return {
+    id: `qishui-${aw.track_id || shareUrl}`,
+    title: aw.trackName,
+    artist: aw.artistName || '未知歌手',
+    cover: aw.coverURL || undefined,
+    duration: typeof aw.duration === 'number' ? aw.duration : undefined,
+    lyrics: sentences
+      .filter((x: any) => x && typeof x.text === 'string')
+      .map((x: any) => ({ startMs: x.startMs || 0, endMs: x.endMs || 0, text: String(x.text).trim() })),
+    audioUrl: aw.url || undefined,
+    shareUrl,
+    trackId: aw.track_id ? String(aw.track_id) : undefined,
+    resolvedAt: Date.now(),
+  }
+}
+
+export async function resolveQishuiShare(text: string): Promise<Song> {
+  const url = extractShareUrl(text)
+  if (!url) throw new Error('没找到链接，把汽水分享的整段文案粘贴进来即可')
+  let host = ''
+  try { host = new URL(url).hostname } catch { throw new Error('链接格式不对') }
+  if (!/(^|\.)douyin\.com$/.test(host)) throw new Error('只支持汽水音乐分享链接（qishui.douyin.com）')
+  if (inTauri) {
+    const song = await invoke<Song>('resolve_qishui_share', { url })
+    return { ...song, resolvedAt: Date.now() }
+  }
+  const resp = await fetch(url, { redirect: 'follow' })
+  if (!resp.ok) throw new Error(`分享页打开失败（${resp.status}）`)
+  return parseQishuiHtml(await resp.text(), url)
 }
