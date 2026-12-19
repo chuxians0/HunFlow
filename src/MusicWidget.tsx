@@ -1,66 +1,78 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { GlassCard } from '@/components/liquid-glass/glass-card'
-import { inTauri, invoke, loadSettings, type Settings } from './shared'
+import type { Settings } from './shared'
 
-// v0.1 说明：汽水 / 网易云真实播放与实时歌词尚未接通。
-// 这里的歌名与歌词是明确标注的「示例演示」，只用来验证液态玻璃组件的
-// 触碰、展开、拖动手感；登录按钮会在主窗口程序内打开各自网页版登录页。
+// 音乐组件直接内嵌在主窗口 DOM 里（v0.1.1 起取消独立悬浮窗），
+// 随主窗口移动 / 最小化 / 缩放天然跟随，不会被裁切或落在窗口外。
+// 汽水 / 网易云真实播放与实时歌词尚未接通，歌名歌词是标注「示例」的演示；
+// 登录按钮通过 openUrl 在主窗口程序内打开网页版，绝不跳外部浏览器。
 
 type DemoSong = { title: string; artist: string; lyric: string; hue: number }
 const DEMO: DemoSong[] = [
   { title: '示例歌曲一', artist: '示例歌手', lyric: '歌词逐字唱到哪里，就亮到哪里', hue: 205 },
   { title: '示例歌曲二', artist: '示例歌手', lyric: '换一首歌，封面和歌名一起滑动切换', hue: 340 },
-  { title: '示例歌曲三', artist: '示例歌手', lyric: '拖动这个组件，可以放到页面任何地方', hue: 38 },
+  { title: '示例歌曲三', artist: '示例歌手', lyric: '拖动这个组件，可以放到窗口任何地方', hue: 38 },
 ]
 const LOGIN_URLS = {
   qishui: { label: '汽水音乐', url: 'https://music.douyin.com/' },
   netease: { label: '网易云', url: 'https://music.163.com/' },
 } as const
 type Source = keyof typeof LOGIN_URLS
+export type MusicRect = { x: number; y: number; w: number; h: number }
 
-async function setWinSize(w: number, h: number, anchorBottom: boolean) {
-  if (!inTauri) return
-  const { getCurrentWindow, LogicalSize, LogicalPosition } = await import('@tauri-apps/api/window')
-  const win = getCurrentWindow()
-  const scale = await win.scaleFactor()
-  const pos = await win.outerPosition()
-  const size = await win.outerSize()
-  const oldH = size.height / scale
-  await win.setSize(new LogicalSize(w, h))
-  if (anchorBottom) {
-    await win.setPosition(new LogicalPosition(pos.x / scale, pos.y / scale + (oldH - h)))
+const SIZES = {
+  icon: { w: 88, h: 112 },
+  hover: { w: 300, h: 112 },
+  capsule: { w: 480, h: 264 },
+} as const
+const MARGIN = 16
+const POS_KEY = 'hunflow-music-pos-v2'
+
+function clampPos(x: number, y: number, w: number, h: number) {
+  return {
+    x: Math.min(Math.max(x, MARGIN), Math.max(MARGIN, window.innerWidth - w - MARGIN)),
+    y: Math.min(Math.max(y, MARGIN), Math.max(MARGIN, window.innerHeight - h - MARGIN)),
   }
 }
+function loadPos() {
+  try {
+    const p = JSON.parse(localStorage.getItem(POS_KEY) || 'null')
+    if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) return p as { x: number; y: number }
+  } catch { /* 坏坐标直接丢弃，用默认位置自愈 */ }
+  return { x: MARGIN, y: window.innerHeight - SIZES.icon.h - MARGIN }
+}
 
-export default function MusicWidget() {
-  const [settings, setSettings] = useState<Settings>(loadSettings)
-  const [expanded, setExpanded] = useState(() => new URLSearchParams(location.search).has('expanded'))
+export default function MusicWidget(props: {
+  settings: Settings
+  openUrl: (url: string, title: string) => void
+  onRect: (r: MusicRect | null) => void
+}) {
+  const { settings, openUrl, onRect } = props
+  const [expanded, setExpanded] = useState(() => new URLSearchParams(location.search).has('music-expanded'))
   const [hover, setHover] = useState(false)
   const [playing, setPlaying] = useState(true)
   const [idx, setIdx] = useState(0)
   const [progress, setProgress] = useState(0.32)
   const [source, setSource] = useState<Source>('qishui')
-  const dragRef = useRef<{ x: number; y: number; moved: boolean } | null>(null)
+  const [pos, setPos] = useState(loadPos)
+  const dragRef = useRef<{ dx: number; dy: number; moved: boolean } | null>(null)
   const song = DEMO[idx]
   const tint = 1 - settings.glassIntensity * 0.55
+  const size = expanded ? SIZES.capsule : hover ? SIZES.hover : SIZES.icon
+  // 展开/悬停时以左下角为锚点生长，位置始终钳制在主窗口内
+  const clamped = clampPos(pos.x, pos.y, size.w, size.h)
 
   useEffect(() => {
-    document.body.style.background = inTauri ? 'transparent' : ''
-    if (!inTauri) return
-    let un: (() => void) | undefined
-    ;(async () => {
-      const { listen } = await import('@tauri-apps/api/event')
-      un = await listen<Settings>('settings-changed', (e) => setSettings(e.payload))
-      const saved = localStorage.getItem('hunflow-music-pos')
-      if (saved) {
-        const { dx, dy } = JSON.parse(saved)
-        await invoke('place_music', { dx, dy }).catch(() => {})
-      }
-      const { getCurrentWindow } = await import('@tauri-apps/api/window')
-      await getCurrentWindow().show()
-    })()
-    return () => un?.()
-  }, [])
+    if (!settings.musicEnabled) { onRect(null); return }
+    onRect({ x: clamped.x, y: clamped.y, w: size.w, h: size.h })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [clamped.x, clamped.y, size.w, size.h, settings.musicEnabled])
+
+  useEffect(() => {
+    const onResize = () => setPos((p) => clampPos(p.x, p.y, size.w, size.h))
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [size.w, size.h])
 
   useEffect(() => {
     if (!playing) return
@@ -68,59 +80,55 @@ export default function MusicWidget() {
     return () => clearInterval(t)
   }, [playing])
 
-  const resize = useCallback((mode: 'icon' | 'hover' | 'capsule') => {
-    if (mode === 'capsule') setWinSize(480, 236, true)
-    else if (mode === 'hover') setWinSize(292, 96, true)
-    else setWinSize(96, 96, true)
-  }, [])
+  if (!settings.musicEnabled) return null
 
-  const toggleExpand = () => {
-    const next = !expanded
-    setExpanded(next)
-    resize(next ? 'capsule' : hover ? 'hover' : 'icon')
-  }
-
-  // 点击与拖动自动区分：移动超过 5px 才开始原生拖窗
+  // 拖动用 window 级监听，不做 setPointerCapture：
+  // capture 会把后续 click 的目标劫持到容器，图标/胶囊的 onClick 永远不触发
+  //（v0.1.1 点击审计实测抓到的问题）。
   const onPointerDown = (e: React.PointerEvent) => {
-    dragRef.current = { x: e.clientX, y: e.clientY, moved: false }
-  }
-  const onPointerMove = async (e: React.PointerEvent) => {
-    const d = dragRef.current
-    if (!d || d.moved) return
-    if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > 5) {
-      d.moved = true
-      if (inTauri) {
-        const { getCurrentWindow } = await import('@tauri-apps/api/window')
-        await getCurrentWindow().startDragging()
-      }
+    const startX = e.clientX
+    const startY = e.clientY
+    const origX = clamped.x
+    const origY = clamped.y
+    dragRef.current = { dx: startX - origX, dy: startY - origY, moved: false }
+    const move = (ev: PointerEvent) => {
+      const d = dragRef.current
+      if (!d) return
+      const nx = ev.clientX - d.dx
+      const ny = ev.clientY - d.dy
+      if (Math.hypot(nx - origX, ny - origY) > 4) d.moved = true
+      if (d.moved) setPos(clampPos(nx, ny, size.w, size.h))
     }
-  }
-  const onPointerUp = async () => {
-    const d = dragRef.current
-    dragRef.current = null
-    if (d?.moved && inTauri) {
-      const rel = await invoke<{ dx: number; dy: number }>('snap_music').catch(() => null)
-      if (rel) localStorage.setItem('hunflow-music-pos', JSON.stringify(rel))
+    const up = () => {
+      window.removeEventListener('pointermove', move)
+      window.removeEventListener('pointerup', up)
+      const d = dragRef.current
+      // click 事件在 pointerup 之后触发，延迟清 moved 标记让 click 能判断
+      setTimeout(() => { dragRef.current = null }, 0)
+      if (!d?.moved) return
+      setPos((cur) => {
+        let { x, y } = clampPos(cur.x, cur.y, size.w, size.h)
+        if (x < MARGIN + 32) x = MARGIN
+        if (window.innerWidth - (x + size.w) < MARGIN + 32) x = window.innerWidth - size.w - MARGIN
+        if (y < MARGIN + 32) y = MARGIN
+        if (window.innerHeight - (y + size.h) < MARGIN + 32) y = window.innerHeight - size.h - MARGIN
+        const next = clampPos(x, y, size.w, size.h)
+        localStorage.setItem(POS_KEY, JSON.stringify(next))
+        return next
+      })
     }
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', up)
   }
   const clickIfNotDragged = (fn: () => void) => () => {
     if (!dragRef.current?.moved) fn()
   }
 
-  const openLogin = async () => {
-    if (inTauri) {
-      const { emitTo } = await import('@tauri-apps/api/event')
-      await emitTo('main', 'open-url', { url: LOGIN_URLS[source].url, title: LOGIN_URLS[source].label })
-    } else {
-      window.open(LOGIN_URLS[source].url, '_blank')
-    }
-  }
-
-  const cover = (size: number, radius: string) => (
+  const cover = (s: number, radius: string) => (
     <div
       className="flex shrink-0 items-center justify-center text-white shadow-lg"
       style={{
-        width: size, height: size, borderRadius: radius, fontSize: size * 0.42,
+        width: s, height: s, borderRadius: radius, fontSize: s * 0.42,
         background: `conic-gradient(from 210deg, hsl(${song.hue} 85% 45%), #111 55%, hsl(${song.hue} 85% 45%))`,
         filter: playing ? 'none' : 'grayscale(.8)',
         transition: 'filter .3s',
@@ -144,46 +152,43 @@ export default function MusicWidget() {
   const chars = [...song.lyric]
   const lit = Math.floor(chars.length * progress)
 
-  if (!settings.musicEnabled) return null
-
   return (
     <div
-      className={`flex h-full w-full ${expanded ? 'items-end justify-center' : 'items-end justify-start'} p-2`}
-      style={inTauri ? undefined : { background: 'linear-gradient(135deg,#bae6fd,#fbcfe8 55%,#fde68a)' }}
+      className="absolute z-30 touch-none select-none"
+      style={{ left: clamped.x, top: clamped.y, width: size.w, height: size.h }}
       onPointerDown={onPointerDown}
-      onPointerMove={onPointerMove}
-      onPointerUp={onPointerUp}
+      onMouseEnter={() => setHover(true)}
+      onMouseLeave={() => setHover(false)}
     >
       {!expanded ? (
-        <div
-          className="flex items-center gap-2"
-          onMouseEnter={() => { setHover(true); resize('hover') }}
-          onMouseLeave={() => { setHover(false); resize('icon') }}
-        >
-          <div onClick={clickIfNotDragged(toggleExpand)} title="点击展开歌词，按住可拖动">
-            <GlassCard live tint={tint} blur={2} className="flex size-[72px] cursor-pointer items-center justify-center !rounded-full p-0">
-              {cover(52, '50%')}
-            </GlassCard>
-          </div>
+        <div className="flex h-full flex-col justify-end">
           <div
-            className="overflow-hidden transition-all duration-300"
-            style={{ width: hover ? 168 : 0, opacity: hover ? 1 : 0 }}
+            className="mb-1.5 w-fit max-w-full truncate rounded-full bg-neutral-900/85 px-3 py-1 text-xs whitespace-nowrap text-white transition-opacity duration-200"
+            style={{ opacity: hover ? 1 : 0 }}
           >
-            <GlassCard live tint={tint} blur={2} className="flex items-center justify-center gap-2 !rounded-full px-3 py-2">
-              {ctlBtn('⏮', prev)}
-              {ctlBtn(playing ? '⏸' : '▶', () => setPlaying(!playing), true)}
-              {ctlBtn('⏭', next)}
-            </GlassCard>
+            {song.title} · {song.artist}（示例）
           </div>
-          {hover && (
-            <div className="absolute bottom-[92px] left-3 whitespace-nowrap rounded-full bg-neutral-900/85 px-3 py-1 text-xs text-white">
-              {song.title} · {song.artist}（示例）
+          <div className="flex items-center gap-2">
+            <div onClick={clickIfNotDragged(() => setExpanded(true))} title="点击展开歌词，按住可拖动">
+              <GlassCard live tint={tint} blur={2} className="flex size-[72px] cursor-pointer items-center justify-center !rounded-full p-0">
+                {cover(52, '50%')}
+              </GlassCard>
             </div>
-          )}
+            <div
+              className="overflow-hidden transition-all duration-300"
+              style={{ width: hover ? 196 : 0, opacity: hover ? 1 : 0 }}
+            >
+              <GlassCard live tint={tint} blur={2} className="flex items-center justify-center gap-2 !rounded-full px-3 py-2">
+                {ctlBtn('⏮', prev)}
+                {ctlBtn(playing ? '⏸' : '▶', () => setPlaying(!playing), true)}
+                {ctlBtn('⏭', next)}
+              </GlassCard>
+            </div>
+          </div>
         </div>
       ) : (
-        <GlassCard live tint={tint} blur={2} className="anim-pop w-[460px] !rounded-[30px] px-6 py-5">
-          <div className="flex items-center gap-3" onClick={clickIfNotDragged(toggleExpand)} title="点击缩回图标，按住可拖动">
+        <GlassCard live tint={tint} blur={2} className="anim-pop h-full w-full !rounded-[30px] px-6 py-5">
+          <div className="flex items-center gap-3" onClick={clickIfNotDragged(() => setExpanded(false))} title="点击缩回图标，按住可拖动">
             {cover(46, '14px')}
             <div className="min-w-0">
               <div className="truncate text-[15px] font-semibold">
@@ -217,7 +222,7 @@ export default function MusicWidget() {
             <div className="h-full rounded bg-neutral-900" style={{ width: `${progress * 100}%` }} />
           </div>
           <button
-            onClick={(e) => { e.stopPropagation(); openLogin() }}
+            onClick={(e) => { e.stopPropagation(); openUrl(LOGIN_URLS[source].url, LOGIN_URLS[source].label) }}
             onPointerDown={(e) => e.stopPropagation()}
             className="mt-3 w-full rounded-full bg-white/60 py-1.5 text-xs text-neutral-700 shadow-sm transition hover:bg-white"
           >
