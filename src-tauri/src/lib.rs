@@ -2241,6 +2241,130 @@ fn set_bookmark_pinned(app: AppHandle, pinned: bool) -> Result<(), String> {
         .map_err(|e| format!("广播固定状态失败：{e}"))
 }
 
+
+// ---------- 网站真实图标（多源，走系统代理，文件缓存） ----------
+// v1.0.0：抖音等站点字母占位问题。旧版只靠 WebView <img> 直连
+// /favicon.ico，部分站点该路径返回 HTML 或被拦。改 Rust 多源抓取：
+// 页面声明的 <link rel=icon>、/favicon.ico、apple-touch-icon、
+// Google s2、DuckDuckGo，逐个验图片魔数，成功缓存文件，失败落日志。
+fn b64_encode(data: &[u8]) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for ch in data.chunks(3) {
+        let b = [ch[0], *ch.get(1).unwrap_or(&0), *ch.get(2).unwrap_or(&0)];
+        out.push(T[(b[0] >> 2) as usize] as char);
+        out.push(T[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
+        out.push(if ch.len() > 1 { T[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char } else { '=' });
+        out.push(if ch.len() > 2 { T[(b[2] & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn image_mime(data: &[u8]) -> Option<&'static str> {
+    if data.starts_with(&[0x89, b'P', b'N', b'G']) { Some("image/png") }
+    else if data.starts_with(&[0, 0, 1, 0]) || data.starts_with(&[0, 0, 2, 0]) { Some("image/x-icon") }
+    else if data.starts_with(&[0xFF, 0xD8, 0xFF]) { Some("image/jpeg") }
+    else if data.starts_with(b"GIF8") { Some("image/gif") }
+    else if data.len() > 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" { Some("image/webp") }
+    else if std::str::from_utf8(&data[..data.len().min(256)]).map(|t| t.trim_start().starts_with('<') && t.contains("<svg")).unwrap_or(false) { Some("image/svg+xml") }
+    else { None }
+}
+
+/// 从页面 HTML 提取声明图标（rel 含 icon，含 apple-touch-icon），
+/// 相对地址补全为绝对地址。按声明顺序返回，去重。
+fn declared_icons(html: &str, page_url: &str) -> Vec<String> {
+    let base = match reqwest::Url::parse(page_url) { Ok(u) => u, Err(_) => return vec![] };
+    let low = html.to_lowercase();
+    let mut out: Vec<String> = vec![];
+    let mut from = 0;
+    while let Some(rel) = low[from..].find("<link") {
+        let start = from + rel;
+        let end = low[start..].find('>').map(|e| start + e).unwrap_or(low.len());
+        let tag = &html[start..end];
+        let tag_low = &low[start..end];
+        if tag_low.contains("icon") {
+            if let Some(h) = tag_low.find("href") {
+                let rest = &tag[h + 4..];
+                if let Some(q) = rest.find(['"', '\'']) {
+                    let quote = rest.as_bytes()[q] as char;
+                    if let Some(e) = rest[q + 1..].find(quote) {
+                        let href = &rest[q + 1..q + 1 + e];
+                        // 抖音等站点声明空 data: 图标，跳过走常规路径
+                        if href.starts_with("data:") { from = end + 1; continue; }
+                        if let Ok(u) = base.join(href) {
+                            let u = u.to_string();
+                            if !out.contains(&u) { out.push(u); }
+                        }
+                    }
+                }
+            }
+        }
+        from = end + 1;
+        if from >= low.len() || out.len() >= 6 { break; }
+    }
+    out
+}
+
+#[tauri::command]
+async fn fetch_favicon(app: AppHandle, url: String) -> Result<String, String> {
+    let parsed = reqwest::Url::parse(&url).map_err(|_| "网址不合法".to_string())?;
+    let host = parsed.host_str().unwrap_or("").to_string();
+    if host.is_empty() { return Err("网址没有域名".into()); }
+    let cache_dir = app.path().app_data_dir().map_err(|e| e.to_string())?.join("favicons");
+    let cache_file = cache_dir.join(format!("{}.txt", host.replace(['/', ':', '*', '?', '"', '<', '>', '|'], "_")));
+    if let Ok(cached) = std::fs::read_to_string(&cache_file) {
+        if cached.starts_with("data:image/") { return Ok(cached); }
+    }
+    let client = http_client(5)?;
+    let origin = format!("{}://{}", parsed.scheme(), parsed.host_str().unwrap_or(""));
+    let mut candidates: Vec<String> = vec![];
+    // 1) 页面声明图标
+    if let Ok(resp) = client.get(&url).send().await {
+        if resp.status().is_success() {
+            if let Ok(html) = resp.text().await {
+                candidates.extend(declared_icons(&html[..html.len().min(300_000)], &url));
+            }
+        }
+    }
+    // 2) 常规路径 + 3) 公共服务
+    for u in [
+        format!("{origin}/favicon.ico"),
+        format!("{origin}/apple-touch-icon.png"),
+        format!("{origin}/apple-touch-icon-precomposed.png"),
+        format!("https://www.google.com/s2/favicons?domain={host}&sz=64"),
+        format!("https://icons.duckduckgo.com/ip3/{host}.ico"),
+    ] {
+        if !candidates.contains(&u) { candidates.push(u); }
+    }
+    let mut failures: Vec<String> = vec![];
+    for cand in &candidates {
+        match client.get(cand).send().await {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                match resp.bytes().await {
+                    Ok(bytes) if status == 200 && bytes.len() > 70 && bytes.len() < 512_000 => {
+                        if let Some(mime) = image_mime(&bytes) {
+                            // Google s2 对未知域名返回默认地球图标（小尺寸），
+                            // 仍算真实服务结果；站点自有源排在前面优先。
+                            let data_url = format!("data:{mime};base64,{}", b64_encode(&bytes));
+                            let _ = std::fs::create_dir_all(&cache_dir);
+                            let _ = std::fs::write(&cache_file, &data_url);
+                            log_line(&app, &format!("图标 {host}：来源 {cand} 成功（{mime} {} 字节）", bytes.len()));
+                            return Ok(data_url);
+                        }
+                        failures.push(format!("{cand} 非图片"));
+                    }
+                    Ok(bytes) => failures.push(format!("{cand} HTTP {status} {} 字节", bytes.len())),
+                    Err(e) => failures.push(format!("{cand} 读取失败 timeout={}", e.is_timeout())),
+                }
+            }
+            Err(e) => failures.push(format!("{cand} 请求失败 timeout={} connect={}", e.is_timeout(), e.is_connect())),
+        }
+    }
+    log_line(&app, &format!("图标 {host}：全部来源失败，字母占位兜底。{}", failures.join("；")));
+    Err(format!("{host} 图标全部来源失败"))
+}
+
 pub fn run() {
     tauri::Builder::default()
         .manage(AppState::default())
@@ -2263,6 +2387,7 @@ pub fn run() {
             read_startup_log,
             reload_chrome_layers,
             set_bookmark_pinned,
+            fetch_favicon,
             soda::soda_cache_songs,
             soda::soda_now_playing,
             soda::soda_control,
