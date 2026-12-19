@@ -406,8 +406,14 @@ export default function App() {
       return merged
     }
     if (!song.shareUrl) return song
-    if (song.audioUrl && song.resolvedAt && Date.now() - song.resolvedAt < 2 * 3600 * 1000) return song
+    // 汽水签名流过期快且直连易被防盗链拦：每次播放前重新解析，
+    // Rust 带 Referer 下载到本地文件，asset 协议播本地文件
     const fresh = await resolveQishuiShare(song.shareUrl)
+    if (inTauri) {
+      const path = await invoke<string>('fetch_qishui_audio', { shareUrl: song.shareUrl })
+      const { convertFileSrc } = await import('@tauri-apps/api/core')
+      fresh.audioUrl = convertFileSrc(path)
+    }
     setMusic((m) => ({
       ...m,
       imported: m.imported.map((x) => (x.id === song.id ? { ...x, ...fresh, id: x.id } : x)),
@@ -418,7 +424,7 @@ export default function App() {
   type NeteaseSyncResult = {
     loggedIn: boolean; nickname: string
     playlists: MusicState['neteasePlaylists']
-    playlistId: number; songs: Song[]
+    playlistId: number; songs: Song[]; likedIds?: number[]
   }
   const syncNetease = useCallback(async (playlistId?: number) => {
     if (!inTauri) return
@@ -435,6 +441,9 @@ export default function App() {
         neteasePlaylists: r.playlists,
         neteasePlaylistId: r.playlistId,
         neteaseSongs: r.songs,
+        // 喜欢歌单的歌红心点亮（替换网易云部分，保留汽水红心）
+        liked: [...m.liked.filter((x) => !x.startsWith('netease-')),
+          ...(r.likedIds || []).map((id) => `netease-${id}`)],
         neteaseError: r.loggedIn ? null : '还没检测到网易云登录，在程序里登录网易云后会自动同步。',
       }))
     } catch (e) {
@@ -462,7 +471,7 @@ export default function App() {
           ...prev, playing: false,
           notice: String(e).includes('netease-unplayable')
             ? '这首歌在网易云受版权/会员限制，拿不到播放地址，换一首试试。'
-            : '这首歌暂时解析不到播放地址，可打开分享页听，或重新导入。',
+            : '这首歌播放失败，点播放重试；还不行就打开分享页听。',
         }))
       }
     }
@@ -487,12 +496,25 @@ export default function App() {
           await playSong(songs[(i + 1) % songs.length])
         } else setMusic((prev) => ({ ...prev, playing: false }))
         break
-      case 'like':
+      case 'like': {
+        const wasLiked = musicRef.current.liked.includes(a.id)
         setMusic((prev) => ({
           ...prev,
-          liked: prev.liked.includes(a.id) ? prev.liked.filter((x) => x !== a.id) : [...prev.liked, a.id],
+          liked: wasLiked ? prev.liked.filter((x) => x !== a.id) : [...prev.liked, a.id],
         }))
+        const target = songs.find((x) => x.id === a.id)
+        if (inTauri && target?.neteaseId) {
+          invoke('netease_like', { id: target.neteaseId, like: !wasLiked }).catch((e) => {
+            // 失败回滚并提示
+            setMusic((prev) => ({
+              ...prev,
+              liked: wasLiked ? [...prev.liked, a.id] : prev.liked.filter((x) => x !== a.id),
+              notice: `红心同步网易云失败：${e}`,
+            }))
+          })
+        }
         break
+      }
       case 'source':
         setMusic((prev) => ({ ...prev, source: a.source }))
         if (a.source === 'netease') void syncNetease() // 先开界面，后台同步带「同步中」提示
