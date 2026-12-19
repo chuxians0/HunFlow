@@ -9,6 +9,7 @@ import {
   type MusicAction, type MusicState, type Settings, type Song, type Tab,
 } from './shared'
 import { Favicon, hostOf } from './Favicon'
+import { ContainerLogo } from './logos'
 import { BookmarkChrome, CornerChrome, SearchChrome, type ChromeCallbacks } from './chrome'
 import { MusicBar, PlaylistPanel } from './MusicWidget'
 
@@ -691,9 +692,10 @@ export default function App() {
   }, [])
 
   // 搜索建议下拉打开时藏起书签带，避免两层浮层互相遮挡
-  const bookmarkVisible = !settingsOpen && heights.search <= 42 &&
+  // 固定时强制常显：不受搜索下拉高度/自动隐藏/rows 设置覆盖
+  const bookmarkVisible = !settingsOpen &&
     (settings.bookmarkPinned ||
-      (settings.bookmarkRows !== 'hidden' &&
+      (heights.search <= 42 && settings.bookmarkRows !== 'hidden' &&
         (settings.bookmarkMode === 'always' ||
           (settings.bookmarkMode === 'auto' && (bmOpen || isBlank)))))
 
@@ -1087,12 +1089,11 @@ export default function App() {
         {t.url ? <Favicon url={t.url} size={16} /> : <span className="text-[11px] font-bold">＋</span>}
       </span>
       {sidebarExpanded && <span className="min-w-0 flex-1 truncate">{t.title}</span>}
-      <span title={tabContainer(t) === 'microsoft' ? 'Edge 模式（独立登录容器）' : 'Google 模式（独立登录容器）'}
-        className="flex size-[16px] shrink-0 items-center justify-center rounded-full text-[9px] font-extrabold"
-        style={{
-          background: tabContainer(t) === 'microsoft' ? '#00a4ef' : '#4285f4',
-          color: '#fff',
-        }}>{tabContainer(t) === 'microsoft' ? 'M' : 'G'}</span>
+      <span title={tabContainer(t) === 'microsoft' ? 'Microsoft / Edge 模式（独立登录容器）' : 'Google 模式（独立登录容器）'}
+        className="flex size-[18px] shrink-0 items-center justify-center rounded-full border"
+        style={{ background: '#fff', borderColor: 'var(--border)' }}>
+        <ContainerLogo container={tabContainer(t)} size={12} />
+      </span>
       {sidebarExpanded && (
         <span className="tab-actions flex shrink-0 items-center">
           <button title={t.pinned ? '取消固定' : '固定'} className="btn"
@@ -1232,9 +1233,10 @@ export default function App() {
                             {hostOf(h.url)}{h.lastVisitMs ? ` · ${fmtTime(h.lastVisitMs)}` : ''}
                           </small>
                         </span>
-                        <span className="shrink-0 rounded px-1 text-[10px] font-bold"
-                          style={{ background: 'var(--hover)', color: h.source === 'chrome' ? '#4285f4' : '#00a4ef' }}>
-                          {h.source === 'chrome' ? 'G' : 'M'}
+                        <span className="flex size-[18px] shrink-0 items-center justify-center rounded-full border"
+                          title={h.source === 'chrome' ? 'Google Chrome 历史' : 'Microsoft Edge 历史'}
+                          style={{ background: '#fff', borderColor: 'var(--border)' }}>
+                          <ContainerLogo container={h.source === 'chrome' ? 'google' : 'microsoft'} size={12} />
                         </span>
                       </div>
                     ))}
@@ -1456,7 +1458,7 @@ function SettingsPage(props: {
           <Card title="搜索引擎" desc="在顶部搜索框输入关键词时用哪个搜索。也可以直接点搜索框右边的 Google / Bing 切换。">
             <div className="py-3"><Seg value={s.engine} onChange={(v) => update({ engine: v })} options={[['google', 'Google（Chrome）'], ['bing', 'Bing（Edge）']]} /></div>
           </Card>
-          <Card title="双浏览器隔离模式" desc="Google 模式与 Edge 模式是两个独立登录容器，数据目录分开，cookie 与登录态互不互通：同一网站可以在两个模式里同时登录不同账号（例如抖音 Google 模式一个号、Edge 模式另一个号）。选 Google 搜索或点 Google 书签，新标签进 Google 容器（标签带蓝色 G 标）；选 Bing 搜索或点 Microsoft 收藏，新标签进 Edge 容器（标签带天蓝 M 标）。已打开标签的容器固定，切换搜索引擎不会改它。Google 头像只读 Google 容器，Microsoft 头像只读 Edge 容器。">
+          <Card title="双浏览器隔离模式" desc="Google 模式与 Edge 模式是两个独立登录容器，数据目录分开，cookie 与登录态互不互通：同一网站可以在两个模式里同时登录不同账号（例如抖音 Google 模式一个号、Edge 模式另一个号）。选 Google 搜索或点 Google 书签，新标签进 Google 容器（标签带 Google logo）；选 Bing 搜索或点 Microsoft 收藏，新标签进 Edge 容器（标签带 Microsoft logo）。已打开标签的容器固定，切换搜索引擎不会改它。Google 头像只读 Google 容器，Microsoft 头像只读 Edge 容器。">
             <div />
           </Card>
           <Card title="账号头像与名字" desc="登录 Google 或 Microsoft 后自动获取头像和名字，显示在右上角。检测不到登录时如实显示未登录。">
