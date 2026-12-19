@@ -177,35 +177,177 @@ fn read_bookmarks_blocking() -> Bookmarks {
     Bookmarks { chrome, edge, notes }
 }
 
-// ---------- 程序内子 WebView（单个，随活动标签导航） ----------
+// ---------- 程序内子 WebView 池（每标签一个，切换只切显隐） ----------
+// v0.1.7 前所有标签共用一个子 WebView，切换标签 = 整页重新导航加载，
+// 这是切换卡顿的主因。v0.1.8 改 WebView 池：每个打开过的标签保留
+// 自己的 WebView（前端 LRU 上限 6 个，超出回收），切换只切显隐、
+// 保留页面状态。创建必须在主线程（同步命令里现场创建会在 Windows
+// 死锁，v0.1.0 根因），走 run_on_main_thread；创建失败回退共用视图。
+
+fn tab_webview_label(tab_id: &str) -> String {
+    let clean: String = tab_id.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    format!("content-{clean}")
+}
+
+fn content_webviews(app: &AppHandle) -> Vec<tauri::Webview> {
+    app.webviews()
+        .into_values()
+        .filter(|w| w.label() == "content" || w.label().starts_with("content-"))
+        .collect()
+}
+
+fn make_content_builder(
+    handle: &AppHandle,
+    label: &str,
+    initial: WebviewUrl,
+) -> WebviewBuilder {
+    let data_dir = handle
+        .path()
+        .app_data_dir()
+        .map(|d| d.join("webview-data"))
+        .unwrap_or_else(|_| PathBuf::from("webview-data"));
+    let app_nav = handle.clone();
+    let app_new = handle.clone();
+    let app_title = handle.clone();
+    let label_nav = label.to_string();
+    let label_title = label.to_string();
+    WebviewBuilder::new(label, initial)
+        .data_directory(data_dir)
+        .on_navigation(move |url| match url.scheme() {
+            "http" | "https" => {
+                let _ = app_nav.emit_to(
+                    "main",
+                    "content-url",
+                    serde_json::json!({ "url": url.to_string(), "label": label_nav }),
+                );
+                true
+            }
+            "about" | "data" | "blob" => true,
+            _ => false,
+        })
+        .on_document_title_changed(move |_wv, title| {
+            if !title.trim().is_empty() {
+                let _ = app_title.emit_to(
+                    "main",
+                    "content-title",
+                    serde_json::json!({ "title": title, "label": label_title }),
+                );
+            }
+        })
+        .on_new_window(move |url, _features| {
+            if matches!(url.scheme(), "http" | "https") {
+                let _ = app_new.emit_to(
+                    "main",
+                    "open-url",
+                    serde_json::json!({
+                        "url": url.to_string(),
+                        "title": url.host_str().unwrap_or("")
+                    }),
+                );
+            }
+            NewWindowResponse::Deny
+        })
+}
+
+/// 确保某标签的 WebView 存在，返回其 label；创建失败回退共用 "content"。
+async fn ensure_tab_webview(app: &AppHandle, tab_id: &str) -> String {
+    let label = tab_webview_label(tab_id);
+    if app.get_webview(&label).is_some() {
+        return label;
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<bool>();
+    let app2 = app.clone();
+    let label2 = label.clone();
+    let queued = app.run_on_main_thread(move || {
+        let ok = (|| {
+            let Some(main) = app2.get_window("main") else { return false };
+            if app2.get_webview(&label2).is_some() {
+                return true;
+            }
+            let builder = make_content_builder(
+                &app2,
+                &label2,
+                WebviewUrl::External("about:blank".parse().unwrap()),
+            );
+            match main.add_child(
+                builder,
+                LogicalPosition::new(246.0, 14.0),
+                LogicalSize::new(800.0, 600.0),
+            ) {
+                Ok(wv) => {
+                    let _ = wv.hide();
+                    true
+                }
+                Err(e) => {
+                    eprintln!("创建标签 WebView {label2} 失败，回退共用视图：{e}");
+                    false
+                }
+            }
+        })();
+        let _ = tx.send(ok);
+    });
+    if queued.is_err() {
+        return "content".to_string();
+    }
+    let ok = tauri::async_runtime::spawn_blocking(move || {
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or(false)
+    })
+    .await
+    .unwrap_or(false);
+    if ok && app.get_webview(&label).is_some() {
+        label
+    } else {
+        "content".to_string()
+    }
+}
 
 #[tauri::command]
-async fn content_navigate(app: AppHandle, url: String) -> Result<(), String> {
-    // 只允许 http/https 在程序内打开；其他协议（microsoft-edge:、chrome: 等）
-    // 一律拒绝，绝不交给系统默认浏览器。
+async fn content_navigate(
+    app: AppHandle,
+    tab_id: Option<String>,
+    url: String,
+) -> Result<String, String> {
+    // 只允许 http/https 在程序内打开；其他协议一律拒绝，不跳外部浏览器。
     let parsed: tauri::Url = url.parse().map_err(|e| format!("网址不对：{e}"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(format!("不支持的网址协议：{}", parsed.scheme()));
     }
-    // 子 WebView 在 setup 阶段已预创建。同步命令里现场创建会在 Windows
-    // 死锁（v0.1.0 点击无响应、跳 Edge 的根因），命令只做 navigate。
+    let label = match &tab_id {
+        Some(id) if !id.is_empty() => ensure_tab_webview(&app, id).await,
+        _ => "content".to_string(),
+    };
     let wv = app
-        .get_webview("content")
+        .get_webview(&label)
         .ok_or("程序内网页视图尚未就绪，请稍后再试")?;
     wv.navigate(parsed).map_err(|e| e.to_string())?;
     let _ = wv.show();
-    Ok(())
+    Ok(label)
 }
 
 #[tauri::command]
-fn content_history(app: AppHandle, action: String) {
-    if let Some(wv) = app.get_webview("content") {
+fn content_history(app: AppHandle, tab_id: Option<String>, action: String) {
+    let label = tab_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .map(tab_webview_label)
+        .filter(|l| app.get_webview(l).is_some())
+        .unwrap_or_else(|| "content".to_string());
+    if let Some(wv) = app.get_webview(&label) {
         let script = match action.as_str() {
             "back" => "history.back()",
             "forward" => "history.forward()",
+            "stop" => "window.stop()",
             _ => "location.reload()",
         };
         let _ = wv.eval(script);
+    }
+}
+
+#[tauri::command]
+fn close_tab_webview(app: AppHandle, tab_id: String) {
+    let label = tab_webview_label(&tab_id);
+    if let Some(wv) = app.get_webview(&label) {
+        let _ = wv.close();
     }
 }
 
@@ -348,18 +490,22 @@ struct NeteaseSongPlay {
 }
 
 fn netease_cookie_header(app: &AppHandle) -> Result<String, String> {
-    let wv = app
-        .get_webview("content")
-        .ok_or("程序内网页视图尚未就绪")?;
     let url: tauri::Url = "https://music.163.com/".parse().unwrap();
-    let cookies = wv
-        .cookies_for_url(url)
-        .map_err(|e| format!("读取网易云登录状态失败：{e}"))?;
-    Ok(cookies
-        .iter()
-        .map(|c| format!("{}={}", c.name(), c.value()))
-        .collect::<Vec<_>>()
-        .join("; "))
+    let mut seen = std::collections::HashSet::new();
+    let mut parts = vec![];
+    for wv in content_webviews(app) {
+        if let Ok(cookies) = wv.cookies_for_url(url.clone()) {
+            for c in cookies {
+                if seen.insert(c.name().to_string()) {
+                    parts.push(format!("{}={}", c.name(), c.value()));
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err("还没检测到网易云登录".to_string());
+    }
+    Ok(parts.join("; "))
 }
 
 async fn netease_get(
@@ -1063,15 +1209,16 @@ struct AccountProfiles {
 }
 
 fn cookie_header_for(app: &AppHandle, urls: &[&str]) -> String {
-    let Some(wv) = app.get_webview("content") else { return String::new() };
     let mut seen = std::collections::HashSet::new();
     let mut parts = vec![];
-    for u in urls {
-        let Ok(url) = u.parse::<tauri::Url>() else { continue };
-        if let Ok(cookies) = wv.cookies_for_url(url) {
-            for c in cookies {
-                if seen.insert(c.name().to_string()) {
-                    parts.push(format!("{}={}", c.name(), c.value()));
+    for wv in content_webviews(app) {
+        for u in urls {
+            let Ok(url) = u.parse::<tauri::Url>() else { continue };
+            if let Ok(cookies) = wv.cookies_for_url(url) {
+                for c in cookies {
+                    if seen.insert(c.name().to_string()) {
+                        parts.push(format!("{}={}", c.name(), c.value()));
+                    }
                 }
             }
         }
@@ -1476,6 +1623,7 @@ pub fn run() {
             webview_set_bounds,
             content_navigate,
             content_history,
+            close_tab_webview,
             resolve_qishui_share,
             netease_sync,
             netease_song,
@@ -1494,53 +1642,11 @@ pub fn run() {
             // 所有入口（书签、搜索、设置链接、音乐登录、页面内
             // target=_blank / window.open）都只 navigate 它或转程序内
             // 新标签，绝不跳 Chrome / Edge。登录态存在独立数据目录。
-            let data_dir = handle
-                .path()
-                .app_data_dir()
-                .map(|d| d.join("webview-data"))
-                .unwrap_or_else(|_| PathBuf::from("webview-data"));
-            let app_nav = handle.clone();
-            let app_new = handle.clone();
-            let app_title = handle.clone();
-            let content_builder = WebviewBuilder::new(
+            let content_builder = make_content_builder(
+                &handle,
                 "content",
                 WebviewUrl::External("about:blank".parse().unwrap()),
-            )
-            .data_directory(data_dir)
-            .on_navigation(move |url| match url.scheme() {
-                "http" | "https" => {
-                    let _ = app_nav.emit_to(
-                        "main",
-                        "content-url",
-                        serde_json::json!({ "url": url.to_string() }),
-                    );
-                    true
-                }
-                "about" | "data" | "blob" => true,
-                _ => false,
-            })
-            .on_document_title_changed(move |_wv, title| {
-                if !title.trim().is_empty() {
-                    let _ = app_title.emit_to(
-                        "main",
-                        "content-title",
-                        serde_json::json!({ "title": title }),
-                    );
-                }
-            })
-            .on_new_window(move |url, _features| {
-                if matches!(url.scheme(), "http" | "https") {
-                    let _ = app_new.emit_to(
-                        "main",
-                        "open-url",
-                        serde_json::json!({
-                            "url": url.to_string(),
-                            "title": url.host_str().unwrap_or("")
-                        }),
-                    );
-                }
-                NewWindowResponse::Deny
-            });
+            );
             match main.add_child(
                 content_builder,
                 LogicalPosition::new(246.0, 14.0),
