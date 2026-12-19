@@ -138,6 +138,7 @@ export type ChromeState = {
   playlistOpen: boolean
   account: AccountState
   browserSync: BrowserSyncState
+  pageLoading: boolean
 }
 
 // 同步标签页/历史：读本机 Chrome/Edge 本地数据，只读不上传
