@@ -1,6 +1,6 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
-  "description": "HunFlow windows",
+  "description": "HunFlow main window and in-window chrome layers",
   "identifier": "default",
   "permissions": [
     "core:default",
@@ -14,8 +14,13 @@
     "core:window:allow-is-maximized"
   ],
   "windows": [
+    "main"
+  ],
+  "webviews": [
     "main",
-    "music",
-    "dropdown"
+    "search",
+    "bookmark",
+    "corner",
+    "music"
   ]
 }
