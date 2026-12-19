@@ -1569,6 +1569,50 @@ fn utf8_len(b: u8) -> usize {
     else if b >> 4 == 0b1110 { 3 } else if b >> 3 == 0b11110 { 4 } else { 1 }
 }
 
+
+/// 严格邮箱校验。v0.2.6 真机：myaccount 页面模板里的 "%.@.null"
+/// 被旧版当成邮箱（本地部分 "%"、域名 ".null" 都蒙混过关），名字
+/// 又取了邻近脚本路径 "/idvp_worker.js"。本地部分须字母数字开头
+/// 结尾、域名每段合法、顶级域为真实字母串且拒绝 null/localhost。
+fn valid_email(cand: &str) -> bool {
+    let Some((local, domain)) = cand.split_once('@') else { return false };
+    if local.is_empty() || local.len() > 64 || domain.len() > 253 { return false; }
+    let lb = local.as_bytes();
+    if !lb[0].is_ascii_alphanumeric() || !lb[lb.len() - 1].is_ascii_alphanumeric() { return false; }
+    if !local.chars().all(|c| c.is_ascii_alphanumeric() || "._%+-".contains(c)) { return false; }
+    if local.contains("..") { return false; }
+    let labels: Vec<&str> = domain.split('.').collect();
+    if labels.len() < 2 { return false; }
+    for lab in &labels {
+        if lab.is_empty() || lab.len() > 63 { return false; }
+        let b = lab.as_bytes();
+        if !b[0].is_ascii_alphanumeric() || !b[b.len() - 1].is_ascii_alphanumeric() { return false; }
+        if !lab.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') { return false; }
+    }
+    let tld = labels[labels.len() - 1].to_lowercase();
+    tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic())
+        && !["null", "localhost", "invalid", "local", "internal"].contains(&tld.as_str())
+}
+
+/// 显示名校验：拒绝路径/文件名/URL/模板残片。真名只含文字、空格、
+/// 常见标点；含斜杠、反斜杠、文件扩展名、% 占位、等号一律拒绝。
+fn valid_name(raw: &str) -> Option<String> {
+    let n = raw.trim().trim_matches(['"', '\'', '(', ')', '（', '）', ':', '：', ',', ' ']).trim();
+    if n.is_empty() || n.chars().count() > 40 { return None; }
+    if n.contains(['@', '/', '\\', '<', '>', '=', '%', '{', '}', '[', ']', '|', '#', '?', '&', ';']) { return None; }
+    let low = n.to_lowercase();
+    if [".js", ".css", ".html", ".htm", ".json", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".woff", ".woff2", ".map", ".txt", ".xml"]
+        .iter().any(|e| low.ends_with(e)) { return None; }
+    if low.starts_with("http") || low.starts_with("www.") { return None; }
+    if n.contains("Google") && (n.contains("账号") || n.contains("Account")) { return None; }
+    if ["email","name","id","url","type","value","key","data","null","true","false",
+        "displayname","givenname","familyname","photo","avatar","profile","undefined"]
+        .contains(&low.as_str()) { return None; }
+    // 必须含至少一个字母或汉字，不能是纯数字/符号
+    if !n.chars().any(|c| c.is_alphabetic()) { return None; }
+    Some(n.to_string())
+}
+
 /// 从 HTML/JSON 文本里找第一个邮箱
 fn find_email(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
@@ -1594,9 +1638,9 @@ fn find_email(text: &str) -> Option<String> {
                 break;
             }
         }
-        let cand = &text[start..end];
-        if cand.contains('.') && !cand.starts_with('@') && cand.len() > 5 {
-            return Some(cand.to_string());
+        let cand = text[start..end].trim_end_matches(['.', '-']);
+        if valid_email(cand) {
+            return Some(cand.to_lowercase());
         }
     }
     None
@@ -1630,14 +1674,11 @@ fn find_all_emails(text: &str) -> Vec<String> {
             if c.is_ascii_alphanumeric() || ".-".contains(c) { end += 1; } else { break; }
         }
         let cand = text[start..end].trim_end_matches(['.', '-']).to_lowercase();
+        if !valid_email(&cand) { continue; }
         let (local, domain) = match cand.split_once('@') {
             Some(v) => v,
             None => continue,
         };
-        let tld_ok = domain.rsplit('.').next()
-            .map(|t| t.len() >= 2 && t.chars().all(|c| c.is_ascii_alphabetic()))
-            .unwrap_or(false);
-        if local.is_empty() || !domain.contains('.') || !tld_ok { continue; }
         if ["noreply", "no-reply", "support", "example", "privacy", "abuse"]
             .iter().any(|k| local.contains(k)) { continue; }
         if domain.ends_with("google.com") && local != "gmail" && !cand.ends_with("@gmail.com") {
@@ -1663,17 +1704,7 @@ fn pick_email(text: &str) -> Option<String> {
 /// 「Google 账号：名字 (邮箱)」/「Google Account: Name (email)」；
 /// WIZ 数据块形如 ["名字","邮箱",...] 或 ["邮箱","名字"]。
 fn name_near_email(text: &str, email: &str) -> Option<String> {
-    let valid = |n: &str| -> Option<String> {
-        let n = n.trim().trim_matches(['"', '\'', '(', ')', '（', '）', ':', '：', ',', ' ']);
-        if n.is_empty() || n.contains('@') || n.chars().count() > 40 { return None; }
-        if n.contains("Google") && (n.contains("账号") || n.contains("Account")) { return None; }
-        if n.starts_with("http") || n.contains('<') || n.contains('>') { return None; }
-        // JSON 键名/字段名不是显示名
-        if ["email","name","id","url","type","value","key","data","null","true","false",
-            "displayname","givenname","familyname","photo","avatar","profile"]
-            .contains(&n.to_lowercase().as_str()) { return None; }
-        Some(n.to_string())
-    };
+    let valid = |n: &str| -> Option<String> { valid_name(n) };
     let mut from = 0;
     while let Some(rel) = text[from..].find(email) {
         let pos = from + rel;
@@ -1740,42 +1771,66 @@ fn extract_avatar(text: &str) -> Option<String> {
     fallback
 }
 
+
+/// aria-label「Google 账号：名字 (邮箱)」/「Google Account: Name (email)」
+/// 是页面里最可靠的名字来源，候选评分排第一。
+fn aria_account_name(text: &str) -> Option<(String, Option<String>)> {
+    for pat in ["Google 账号：", "Google 账号:", "Google Account:", "Google Account："] {
+        let mut from = 0;
+        while let Some(rel) = text[from..].find(pat) {
+            let start = from + rel + pat.len();
+            let rest = &text[start..];
+            let seg_end = rest.find(['"', '<']).unwrap_or(rest.len().min(120));
+            let seg = &rest[..seg_end.min(rest.len())];
+            // seg 形如 名字 (邮箱) 或 名字（邮箱）
+            let (name_part, email_part) = match seg.find(['(', '（']) {
+                Some(i) => (&seg[..i], Some(seg[i..].trim_matches(['(', ')', '（', '）', ' ']))),
+                None => (seg, None),
+            };
+            if let Some(n) = valid_name(name_part) {
+                let em = email_part.filter(|e| valid_email(e)).map(|e| e.to_lowercase());
+                return Some((n, em));
+            }
+            from = start;
+            if from >= text.len() { break; }
+        }
+    }
+    None
+}
+
 /// myaccount 页面解析：返回 (名字, 邮箱, 头像, 诊断串)。
 /// 诊断只记是否提取到与候选数，不记完整邮箱/名字进日志。
 fn parse_google_page(html: &str) -> (String, String, Option<String>, String) {
     let clean = unescape_html_json(html);
-    let email = pick_email(&clean).unwrap_or_default();
     let avatar = extract_avatar(&clean);
     let mut name = String::new();
     let mut name_src = "无";
-    if !email.is_empty() {
-        if let Some(n) = name_near_email(&clean, &email) { name = n; name_src = "邮箱邻近"; }
+    let mut email = String::new();
+    // 候选评分：aria-label 第一，JSON name/email 字段第二，邮箱邻近第三。
+    if let Some((n, em)) = aria_account_name(&clean) {
+        name = n; name_src = "aria-label";
+        if let Some(e) = em { email = e; }
     }
+    if email.is_empty() {
+        for key in ["email", "emailAddress"] {
+            if let Some(e) = json_str_value(&clean, key).filter(|e| valid_email(e)) {
+                email = e.to_lowercase(); break;
+            }
+        }
+    }
+    if email.is_empty() { email = pick_email(&clean).unwrap_or_default(); }
     if name.is_empty() {
         for key in ["displayName", "name", "fullName", "givenName"] {
-            if let Some(n) = json_str_value(&clean, key)
-                .filter(|n| !n.contains('@') && n.chars().count() <= 40 && !n.contains('<')) {
+            if let Some(n) = json_str_value(&clean, key).and_then(|v| valid_name(&v)) {
                 name = n; name_src = "JSON字段"; break;
             }
         }
     }
-    if name.is_empty() {
-        // og:title / <title> 兜底（去掉站点后缀）
-        for pat in ["property=\"og:title\" content=\"", "<title>"] {
-            if let Some(i) = clean.find(pat) {
-                let rest = &clean[i + pat.len()..];
-                let end = rest.find(['"', '<']).unwrap_or(rest.len());
-                let t = rest[..end].split(['|', '-', '–']).next().unwrap_or("").trim();
-                if !t.is_empty() && !t.contains("Google") && t.chars().count() <= 40 {
-                    name = t.to_string(); name_src = "标题"; break;
-                }
-            }
-        }
-    }
     if name.is_empty() && !email.is_empty() {
-        name = email.split('@').next().unwrap_or("").to_string();
-        name_src = "邮箱前缀";
+        if let Some(n) = name_near_email(&clean, &email) { name = n; name_src = "邮箱邻近"; }
     }
+    // 解析不到名字就留空，调用方显示「Google 账号·已登录」+头像，
+    // 绝不拿邮箱前缀/乱码凑数。
     let diag = format!(
         "邮箱{} 名字{}({}) 头像{} 邮箱候选{}个",
         if email.is_empty() { "未提取" } else { "已提取" },
@@ -1857,11 +1912,14 @@ async fn google_profile_once(app: &AppHandle) -> AccountProfile {
                         let name = acct.get(2).and_then(|x| x.as_str()).unwrap_or("");
                         let email = acct.get(3).and_then(|x| x.as_str()).unwrap_or("");
                         let avatar = acct.get(4).and_then(|x| x.as_str());
-                        if !email.is_empty() {
+                        // 严格校验：邮箱不合法或名字是路径/文件名时不采信，
+                        // 落到 myaccount 路线，绝不显示乱码。
+                        if valid_email(email) {
+                            let name = valid_name(name).unwrap_or_else(|| "Google 账号·已登录".into());
                             log_line(app, "账号检测 Google：ListAccounts 解析成功（名字/邮箱/头像已提取）");
                             p.logged_in = true;
-                            p.name = name.to_string();
-                            p.email = email.to_string();
+                            p.name = name;
+                            p.email = email.to_lowercase();
                             p.avatar = avatar.map(|s| s.to_string());
                             return p;
                         }
@@ -1897,7 +1955,7 @@ async fn google_profile_once(app: &AppHandle) -> AccountProfile {
             log_line(app, &format!("账号检测 Google myaccount 解析：{diag}"));
             if !email.is_empty() || (!name.is_empty() && avatar.is_some()) {
                 p.logged_in = true;
-                p.name = if name.is_empty() { "Google 账号".into() } else { name };
+                p.name = if name.is_empty() { "Google 账号·已登录".into() } else { name };
                 p.email = email;
                 p.avatar = avatar;
                 return p;
@@ -1907,7 +1965,8 @@ async fn google_profile_once(app: &AppHandle) -> AccountProfile {
             // 用占位文案），不再误报未登录，诊断已落日志。
             if status == 200 {
                 p.logged_in = true;
-                p.name = "Google 账号".into();
+                p.name = "Google 账号·已登录".into();
+                p.avatar = avatar;
                 p.error = Some("已登录，但头像名字没解析出来，详情见启动日志".into());
                 return p;
             }
@@ -1978,10 +2037,8 @@ async fn microsoft_profile_once(app: &AppHandle) -> AccountProfile {
             }
             p.name = json_str_value(&clean, "displayName")
                 .or_else(|| json_str_value(&clean, "name"))
-                .filter(|n| !n.contains('@') && n.len() < 60)
-                .unwrap_or_else(|| {
-                    p.email.split('@').next().unwrap_or("Microsoft 账号").to_string()
-                });
+                .and_then(|n| valid_name(&n))
+                .unwrap_or_else(|| "Microsoft 账号·已登录".to_string());
             p
         }
         Err(e) => {
@@ -2173,6 +2230,17 @@ fn clear_cache_blocking(roots: Vec<PathBuf>) -> ClearCacheResult {
     }
 }
 
+
+/// 书签固定按钮可靠链路：corner 图层点击走 Rust 命令广播目标状态，
+/// 不依赖图层间 emitTo（真机 v0.2.5 点击无作用，事件可能在监听
+/// 重注册间隙丢失）。Rust 落日志并 emit 到 main，主界面收到再落日志。
+#[tauri::command]
+fn set_bookmark_pinned(app: AppHandle, pinned: bool) -> Result<(), String> {
+    log_line(&app, &format!("书签固定命令：pinned={pinned}（corner 经 Rust 广播）"));
+    app.emit_to("main", "chrome-toggle-pin", serde_json::json!({ "pinned": pinned }))
+        .map_err(|e| format!("广播固定状态失败：{e}"))
+}
+
 pub fn run() {
     tauri::Builder::default()
         .manage(AppState::default())
@@ -2194,6 +2262,7 @@ pub fn run() {
             log_event,
             read_startup_log,
             reload_chrome_layers,
+            set_bookmark_pinned,
             soda::soda_cache_songs,
             soda::soda_now_playing,
             soda::soda_control,
@@ -2400,4 +2469,38 @@ mod snss_tests {
         assert_eq!(name, "浩平");
         assert!(avatar.unwrap().ends_with("=s96-c"));
     }
+    #[test]
+    fn rejects_garbage_name_and_email_candidates() {
+        // 真机 v0.2.5：名字「/idvp_worker.js」、邮箱「%.@.null」
+        assert!(!valid_email("%.@.null"));
+        assert!(!valid_email("a@.null"));
+        assert!(!valid_email("%@gmail.com"));
+        assert!(!valid_email("a@gmail"));
+        assert!(!valid_email("a@gmail.c"));
+        assert!(valid_email("mischen2023@gmail.com"));
+        assert!(valid_email("haoping@example.org"));
+        assert_eq!(valid_name("/idvp_worker.js"), None);
+        assert_eq!(valid_name("worker.js"), None);
+        assert_eq!(valid_name("https://example.com/x"), None);
+        assert_eq!(valid_name("%.@.null"), None);
+        assert_eq!(valid_name("null"), None);
+        assert_eq!(valid_name("chen haoping").as_deref(), Some("chen haoping"));
+        assert_eq!(valid_name("浩平").as_deref(), Some("浩平"));
+        // 页面混有模板乱码 + 真实 aria-label：必须取真实名字邮箱
+        let html = r#"<script src="/idvp_worker.js"></script>
+        <div>"%.@.null" "%.@.null" "%.@.null" "%.@.null" "%.@.null"</div>
+        <a aria-label="Google 账号：chen haoping (mischen2023@gmail.com)"></a>
+        <img src="https://lh3.googleusercontent.com/a/ACg8ocK1234567890abcdef=s96-c">"#;
+        let (name, email, avatar, diag) = parse_google_page(html);
+        assert_eq!(name, "chen haoping", "{diag}");
+        assert_eq!(email, "mischen2023@gmail.com", "{diag}");
+        assert!(avatar.is_some());
+        // 只有乱码候选：名字邮箱留空，调用方显示占位，不显示乱码
+        let html2 = r#"<script src="/idvp_worker.js"></script><div>"%.@.null"</div>
+        <img src="https://lh3.googleusercontent.com/a/ACg8ocK1234567890abcdef=s96-c">"#;
+        let (name2, email2, _, _) = parse_google_page(html2);
+        assert_eq!(name2, "");
+        assert_eq!(email2, "");
+    }
+
 }
