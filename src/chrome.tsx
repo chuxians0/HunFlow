@@ -196,6 +196,34 @@ export function BookmarkChrome(props: { state: ChromeState; cb: ChromeCallbacks 
   const nodes = (source === 'google' ? state.bookmarks?.chrome : state.bookmarks?.edge) || []
   const [openFolder, setOpenFolder] = useState<{ key: string; node: BmNode; x: number } | null>(null)
   const stripRef = useRef<HTMLDivElement>(null)
+  // 书签很多单行放不完：横向滑动（滚轮/触控板/拖动），左右箭头+边缘渐隐，
+  // G/M 切换按钮固定不随滑动。全部书签都能滑到点到，不截断。
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const [canLeft, setCanLeft] = useState(false)
+  const [canRight, setCanRight] = useState(false)
+  const dragRef = useRef<{ x: number; left: number; moved: boolean } | null>(null)
+  const updateArrows = () => {
+    const el = scrollRef.current
+    if (!el) return
+    setCanLeft(el.scrollLeft > 4)
+    setCanRight(el.scrollLeft + el.clientWidth < el.scrollWidth - 4)
+  }
+  useEffect(() => {
+    const el = scrollRef.current
+    if (!el) return
+    el.scrollLeft = 0
+    updateArrows()
+    const onWheel = (e: WheelEvent) => {
+      if (el.scrollWidth <= el.clientWidth) return
+      const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY
+      if (delta) { e.preventDefault(); el.scrollLeft += delta }
+    }
+    el.addEventListener('wheel', onWheel, { passive: false })
+    const ro = new ResizeObserver(updateArrows)
+    ro.observe(el)
+    return () => { el.removeEventListener('wheel', onWheel); ro.disconnect() }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [source, nodes.length])
 
   const menuHeight = openFolder?.node.children
     ? Math.min(460, openFolder.node.children.length * 38 + 20)
@@ -273,7 +301,47 @@ export function BookmarkChrome(props: { state: ChromeState; cb: ChromeCallbacks 
           <span className="absolute -right-1 -bottom-1 flex size-[14px] items-center justify-center rounded-full text-[8px] text-white"
             style={{ background: 'var(--accent)' }}>⇄</span>
         </button>
-        <div key={source} className="no-scrollbar flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto whitespace-nowrap">
+        <div className="relative flex min-w-0 flex-1 items-center">
+          {canLeft && (
+            <>
+              <div className="pointer-events-none absolute top-0 bottom-0 left-0 z-10 w-10"
+                style={{ background: 'linear-gradient(to right, var(--panel), transparent)' }} />
+              <button title="向左滑" className="btn absolute left-0 z-20 shadow"
+                style={{ background: 'var(--panel-solid)', border: '1px solid var(--border)', width: 28, height: 28 }}
+                onClick={() => scrollRef.current?.scrollBy({ left: -320, behavior: 'smooth' })}>‹</button>
+            </>
+          )}
+          {canRight && (
+            <>
+              <div className="pointer-events-none absolute top-0 right-0 bottom-0 z-10 w-10"
+                style={{ background: 'linear-gradient(to left, var(--panel), transparent)' }} />
+              <button title="向右滑，还有更多书签" className="btn absolute right-0 z-20 shadow"
+                style={{ background: 'var(--panel-solid)', border: '1px solid var(--border)', width: 28, height: 28 }}
+                onClick={() => scrollRef.current?.scrollBy({ left: 320, behavior: 'smooth' })}>›</button>
+            </>
+          )}
+        <div
+          key={source}
+          ref={scrollRef}
+          onScroll={updateArrows}
+          onPointerDown={(e) => {
+            dragRef.current = { x: e.clientX, left: scrollRef.current?.scrollLeft || 0, moved: false }
+          }}
+          onPointerMove={(e) => {
+            const d = dragRef.current
+            const el = scrollRef.current
+            if (!d || !el || e.buttons !== 1) return
+            const dx = e.clientX - d.x
+            if (Math.abs(dx) > 4) d.moved = true
+            if (d.moved) el.scrollLeft = d.left - dx
+          }}
+          onPointerUp={() => { setTimeout(() => { dragRef.current = null }, 0) }}
+          onClickCapture={(e) => {
+            if (dragRef.current?.moved) { e.preventDefault(); e.stopPropagation() }
+          }}
+          className="no-scrollbar flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto whitespace-nowrap"
+          style={{ cursor: 'grab' }}
+        >
           {nodes.length === 0 && (
             <span className="px-3 text-[13px]" style={{ color: 'var(--muted)' }}>
               {state.bookmarks ? `没有读到 ${source === 'google' ? 'Google' : 'Microsoft'} 收藏（见设置说明）` : '正在读取收藏…'}
@@ -304,6 +372,7 @@ export function BookmarkChrome(props: { state: ChromeState; cb: ChromeCallbacks 
               {n.children && <span className="text-[10px]" style={{ color: 'var(--muted)' }}>⌄</span>}
             </button>
           ))}
+        </div>
         </div>
       </div>
       {openFolder?.node.children && (
