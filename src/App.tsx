@@ -111,13 +111,17 @@ export default function App() {
   const [histOpen, setHistOpen] = useState(() => localStorage.getItem('hunflow-hist-open') !== '0')
   const [histFilter, setHistFilter] = useState('')
   // WebView 池：打开过的标签保留各自页面，切换只切显隐不重导航。
-  // LRU 上限 6，超出回收最久未用的（切回去重新加载）。
+  // LRU 上限 4（视频页内存大，池太深易渲染进程崩溃），超出回收。
   const poolRef = useRef(new Map<string, number>())
   const [pooledIds, setPooledIds] = useState<string[]>([])
+  // 渲染崩溃看门狗：导航后 15 秒没收到 load finished/title，
+  // 判定渲染进程崩溃/白屏，自动重载恢复（最多 2 次，第二次
+  // 先销毁重建该标签 WebView），不整程序闪退；落启动日志。
+  const loadWatchRef = useRef(new Map<string, { timer: ReturnType<typeof setTimeout>; attempts: number; url: string }>())
   const touchPool = useCallback((id: string) => {
     const pool = poolRef.current
     pool.set(id, Date.now())
-    if (pool.size > 6) {
+    if (pool.size > 4) {
       const lru = [...pool.entries()].sort((a, b) => a[1] - b[1])[0]
       if (lru && lru[0] !== id) {
         pool.delete(lru[0])
@@ -334,6 +338,35 @@ export default function App() {
     setSettingsOpen(false)
     setPageLoading(true)
     touchPool(tabId)
+    if (inTauri) {
+      const prevWatch = loadWatchRef.current.get(tabId)
+      if (prevWatch) clearTimeout(prevWatch.timer)
+      const attempts = prevWatch && prevWatch.url === url ? prevWatch.attempts : 0
+      const timer = setTimeout(() => {
+        loadWatchRef.current.delete(tabId)
+        const tab = tabsRef.current.find((t) => t.id === tabId)
+        if (!tab || tab.url !== url) return
+        invoke('log_event', { msg: `渲染看门狗：标签 ${tabId} 打开 ${url} 15秒未完成加载（疑似渲染崩溃/白屏），第 ${attempts + 1} 次自动恢复` }).catch(() => {})
+        if (attempts >= 2) {
+          setPageLoading(false)
+          setNavError('这个页面多次加载失败（渲染进程可能已崩溃），已停止自动重试。点刷新可再试，详情见设置→关于启动日志。')
+          setTimeout(() => setNavError(null), 8000)
+          return
+        }
+        loadWatchRef.current.set(tabId, { timer: 0 as unknown as ReturnType<typeof setTimeout>, attempts: attempts + 1, url })
+        if (attempts === 1) {
+          // 第二次：销毁该标签 WebView 重建，绕开已崩溃的渲染进程
+          poolRef.current.delete(tabId)
+          invoke('close_tab_webview', { tabId }).catch(() => {})
+          setTimeout(() => navigate(tabId, url, tab.title), 400)
+        } else {
+          navigate(tabId, url, tab.title)
+        }
+        setNavError('页面加载异常，已自动重新加载恢复。')
+        setTimeout(() => setNavError(null), 5000)
+      }, 15000)
+      loadWatchRef.current.set(tabId, { timer, attempts, url })
+    }
     if (inTauri) invoke<string>('content_navigate', { tabId, url, container: cont }).then((label) => {
       setNavError(null)
       // v0.2.2：池视图刚创建时停在默认矩形 (246,14,800,600)，布局
@@ -934,8 +967,18 @@ export default function App() {
           setTimeout(() => fetchAccount(), 1500)
         }
       }))
+      reg(await listen<{ event: string; url: string; label?: string }>('content-load', (e) => {
+        const tid = tabIdFromLabel(e.payload.label) || activeIdRef.current
+        if (e.payload.event === 'finished') {
+          const w = loadWatchRef.current.get(tid)
+          if (w) { clearTimeout(w.timer); loadWatchRef.current.delete(tid) }
+          if (tid === activeIdRef.current) setPageLoading(false)
+        }
+      }))
       reg(await listen<{ title: string; label?: string }>('content-title', (e) => {
         const tid = tabIdFromLabel(e.payload.label) || activeIdRef.current
+        const w = loadWatchRef.current.get(tid)
+        if (w) { clearTimeout(w.timer); loadWatchRef.current.delete(tid) }
         if (tid === activeIdRef.current) setPageLoading(false)
         setTabs((ts) => ts.map((t) => (t.id === tid && t.url ? { ...t, title: e.payload.title } : t)))
       }))

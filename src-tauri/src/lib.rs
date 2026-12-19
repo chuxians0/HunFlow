@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use tauri::{
-    webview::{NewWindowResponse, WebviewBuilder},
+    webview::{NewWindowResponse, PageLoadEvent, WebviewBuilder},
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Position, Size, WebviewUrl,
     WindowEvent,
 };
@@ -373,6 +373,14 @@ fn make_content_builder(
     let label_new = label.to_string();
     WebviewBuilder::new(label, initial)
         .data_directory(data_dir)
+        // 视频页白屏/闪退缓解（抖音等）：关原生窗口遮挡计算
+        // （CalculateNativeWinOcclusion 会让子 WebView 误判被遮挡
+        // 不绘制首帧、呈白屏），限制渲染进程数防内存池膨胀，
+        // 保留 wry 默认关闭的 msWebOOUI/msPdfOOUI/msSmartScreenProtection。
+        .additional_browser_args(
+            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion \
+             --renderer-process-limit=4 --autoplay-policy=no-user-gesture-required")
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36 Edg/140.0.0.0")
         .on_navigation(move |url| match url.scheme() {
             "http" | "https" => {
                 let _ = app_nav.emit_to(
@@ -384,6 +392,23 @@ fn make_content_builder(
             }
             "about" | "data" | "blob" => true,
             _ => false,
+        })
+        .on_page_load({
+            let app_load = handle.clone();
+            let label_load = label.to_string();
+            move |_wv, payload| {
+                let event = match payload.event() {
+                    PageLoadEvent::Started => "started",
+                    PageLoadEvent::Finished => "finished",
+                };
+                let _ = app_load.emit_to(
+                    "main", "content-load",
+                    serde_json::json!({
+                        "event": event,
+                        "url": payload.url().to_string(),
+                        "label": label_load,
+                    }));
+            }
         })
         .on_document_title_changed(move |_wv, title| {
             if !title.trim().is_empty() {
@@ -2636,6 +2661,27 @@ fn set_autostart(app: AppHandle, enabled: bool, minimized: bool) -> Result<Autos
 }
 
 pub fn run() {
+    // 崩溃日志：Rust panic 先落文件再退出，下次启动设置→关于
+    // 启动日志里能看到崩溃原因，不再闪退无痕。
+    std::panic::set_hook(Box::new(|info| {
+        let msg = format!("崩溃日志：panic {info}");
+        eprintln!("[hunflow] {msg}");
+        if let Ok(dir) = std::env::var("APPDATA") {
+            let path = PathBuf::from(dir)
+                .join("com.chuxians.hunflow").join("hunflow-startup.log");
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true).append(true).open(&path) {
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis()).unwrap_or(0);
+                let _ = writeln!(f, "[{ts}] {msg}");
+            }
+        }
+    }));
     tauri::Builder::default()
         .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
