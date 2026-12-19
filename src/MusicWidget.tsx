@@ -1,12 +1,12 @@
-import { useEffect, useRef, useState } from 'react'
-import { GlassCard } from '@/components/liquid-glass/glass-card'
-import { sweepFrom, sweepPage } from '@/components/liquid-glass/glass-sweep'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { inTauri, type Settings } from './shared'
 
-// 音乐组件跑在跟随主窗口的透明覆盖层窗口里（v0.1.2）：真正浮在网页之上，
+// 音乐组件跑在跟随主窗口的透明覆盖层窗口里：真正浮在网页之上，
 // 不推挤网页、不留白；位置由 Rust 按主窗口内框同步，移动/最小化/失焦跟随。
-// 材质用 OneMoreThink 液态玻璃源文件：GlassCard 折射 + 展开时 glass-sweep
-// 整页波浪扫过（官方 sweep 概念），不自写近似。
+// v0.1.3 稳定性优先（真机反馈频闪）：去掉 GlassCard live 每帧 DOM 快照 +
+// WebGL 重绘与 Sweep 整页动画——透明覆盖层里它们采不到原生网页像素，
+// 只会让 DWM 反复合成。材质改静态近不透明磨砂卡（Arc/Opera 迷你播放器
+// 式实色卡片），静止时零动画帧、零重绘，底下网页文字不透出来。
 // 汽水 / 网易云真实播放与实时歌词尚未接通，歌单/歌名/歌词是标注「示例」的
 // 演示；登录按钮通过 openUrl 在主窗口程序内新开标签打开网页版。
 
@@ -51,6 +51,24 @@ function loadPos() {
   return { x: MARGIN, bottom: MARGIN }
 }
 
+// 静态磨砂卡：实色近不透明 + 内高光 + 柔和阴影，无 backdrop-filter、
+// 无 WebGL、无每帧重绘。参考 Arc 侧栏媒体卡 / Opera 可分离迷你播放器
+// 的实色卡片做法——浮在网页上靠阴影分层，不靠透明折射。
+function StableCard(props: { alpha: number; className?: string; children: ReactNode }) {
+  return (
+    <div
+      className={props.className}
+      style={{
+        background: `linear-gradient(160deg, rgba(255,255,255,${props.alpha}) 0%, rgba(248,248,250,${props.alpha}) 100%)`,
+        border: '1px solid rgba(17,17,17,.09)',
+        boxShadow: '0 18px 44px rgba(15,23,42,.20), 0 2px 8px rgba(15,23,42,.10), inset 0 1px 0 rgba(255,255,255,.9)',
+      }}
+    >
+      {props.children}
+    </div>
+  )
+}
+
 export default function MusicWidget(props: {
   settings: Settings
   mainSize: { w: number; h: number }
@@ -68,9 +86,11 @@ export default function MusicWidget(props: {
   const [pos, setPos] = useState(loadPos)
   const [prefs, setPrefs] = useState<Prefs>(loadPrefs)
   const dragRef = useRef<{ moved: boolean } | null>(null)
+  const hoverTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const rootRef = useRef<HTMLDivElement>(null)
   const song = DEMO[idx]
-  const tint = 1 - settings.glassIntensity * 0.55
+  // 玻璃强度只调卡片不透明度（0.92–0.99），再透也看得清歌词
+  const cardAlpha = 0.99 - settings.glassIntensity * 0.07
   const size = expanded ? (showPlaylist ? SIZES.playlist : SIZES.capsule) : hover ? SIZES.hover : SIZES.icon
 
   const clamp = (x: number, bottom: number, w: number, h: number) => ({
@@ -108,7 +128,8 @@ export default function MusicWidget(props: {
 
   useEffect(() => {
     if (!playing) return
-    const t = setInterval(() => setProgress((p) => Math.min(1, p + 0.004)), 120)
+    // 进度 0.5 秒一跳 + CSS 线性过渡，静止/播放都不高频重渲染整个组件
+    const t = setInterval(() => setProgress((p) => Math.min(1, p + 0.5 / 30)), 500)
     return () => clearInterval(t)
   }, [playing])
 
@@ -122,19 +143,7 @@ export default function MusicWidget(props: {
 
   if (!settings.musicEnabled) return null
 
-  const expand = () => {
-    const el = rootRef.current
-    if (el && !settings.reduceMotion) {
-      // OneMoreThink sweep：波浪扫过、胶囊在波后展开；无 WebGL 时返回 false 直接展开
-      const played = sweepPage({
-        ...sweepFrom(el, 'bottom'),
-        work: Promise.resolve(),
-        change: () => setExpanded(true),
-      })
-      if (played) return
-    }
-    setExpanded(true)
-  }
+  const expand = () => setExpanded(true) // 一次性淡入展开，无持续动画
 
   const onPointerDown = (e: React.PointerEvent) => {
     const startX = e.clientX
@@ -210,8 +219,8 @@ export default function MusicWidget(props: {
       ref={rootRef}
       className="absolute inset-0 touch-none select-none"
       onPointerDown={onPointerDown}
-      onMouseEnter={() => setHover(true)}
-      onMouseLeave={() => setHover(false)}
+      onMouseEnter={() => { if (hoverTimer.current) clearTimeout(hoverTimer.current); setHover(true) }}
+      onMouseLeave={() => { hoverTimer.current = setTimeout(() => setHover(false), 180) }}
     >
       {!expanded ? (
         <div className="flex h-full flex-col justify-end">
@@ -223,24 +232,23 @@ export default function MusicWidget(props: {
           </div>
           <div className="flex items-center gap-2">
             <div onClick={clickIfNotDragged(expand)} title="点击展开歌词，按住可拖动">
-              <GlassCard live tint={tint} blur={2} className="flex size-[72px] cursor-pointer items-center justify-center !rounded-full p-0">
+              <StableCard alpha={cardAlpha} className="flex size-[72px] cursor-pointer items-center justify-center rounded-full p-0">
                 {cover(52, '50%')}
-              </GlassCard>
+              </StableCard>
             </div>
-            <div
-              className="overflow-hidden transition-all duration-300"
-              style={{ width: hover ? 196 : 0, opacity: hover ? 1 : 0 }}
-            >
-              <GlassCard live tint={tint} blur={2} className="flex items-center justify-center gap-2 !rounded-full px-3 py-2">
+            {hover && (
+            <div className="anim-fade">
+              <StableCard alpha={cardAlpha} className="flex items-center justify-center gap-2 rounded-full px-3 py-2">
                 {ctlBtn('⏮', prev, false, '上一首')}
                 {ctlBtn(playing ? '⏸' : '▶', () => setPlaying(!playing), true, playing ? '暂停' : '播放')}
                 {ctlBtn('⏭', () => next(), false, '下一首')}
-              </GlassCard>
+              </StableCard>
             </div>
+            )}
           </div>
         </div>
       ) : (
-        <GlassCard live tint={tint} blur={2} className="anim-pop flex h-full w-full flex-col !rounded-[30px] px-6 py-5">
+        <StableCard alpha={cardAlpha} className="anim-fade flex h-full w-full flex-col rounded-[30px] px-6 py-5">
           <div className="flex items-center gap-3" onClick={clickIfNotDragged(() => { setExpanded(false); setShowPlaylist(false) })} title="点击缩回图标，按住可拖动">
             {cover(46, '14px')}
             <div className="min-w-0">
@@ -263,7 +271,7 @@ export default function MusicWidget(props: {
           </div>
           <div className="mt-4 text-center text-[19px] font-semibold tracking-wide">
             {chars.map((c, i) => (
-              <span key={i} style={{ color: i < lit ? '#111' : 'rgba(17,17,17,.3)', transition: 'color .2s' }}>{c}</span>
+              <span key={i} style={{ color: i < lit ? '#111' : 'rgba(17,17,17,.3)' }}>{c}</span>
             ))}
           </div>
           <div className="mt-4 flex items-center justify-center gap-3">
@@ -286,10 +294,10 @@ export default function MusicWidget(props: {
             <span className="text-neutral-400">{prefs.autoplay ? '播完接着下一首' : '播完停下'}</span>
           </div>
           <div className="mt-3 h-1 overflow-hidden rounded bg-neutral-900/15">
-            <div className="h-full rounded bg-neutral-900" style={{ width: `${progress * 100}%` }} />
+            <div className="h-full rounded bg-neutral-900 transition-[width] duration-500 ease-linear" style={{ width: `${progress * 100}%` }} />
           </div>
           {showPlaylist && (
-            <div className="mt-3 min-h-0 flex-1 overflow-y-auto rounded-2xl bg-white/55 p-2"
+            <div className="mt-3 min-h-0 flex-1 overflow-y-auto rounded-2xl bg-white/90 p-2"
               onClick={(e) => e.stopPropagation()} onPointerDown={(e) => e.stopPropagation()}>
               <div className="px-2 pt-1 pb-2 text-xs font-semibold text-neutral-500">
                 {LOGIN_URLS[source].label}歌单 · 我喜欢的音乐（示例歌单，登录后同步真实歌单）
@@ -315,7 +323,7 @@ export default function MusicWidget(props: {
           >
             登录{LOGIN_URLS[source].label}（程序内新开标签打开网页版）
           </button>
-        </GlassCard>
+        </StableCard>
       )}
     </div>
   )

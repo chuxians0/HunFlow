@@ -25,12 +25,30 @@ struct OverlayState {
     visible: bool,
 }
 
+// 已真正应用到窗口上的状态缓存（物理像素）。v0.1.3 频闪修复：
+// apply_overlay 以前每次调用都无条件 set_size + set_position + show，
+// 主窗口 Moved/Resized/Focused 与前端上报都会触发，透明覆盖层被
+// DWM 反复重合成而频闪。现在只在位置/尺寸/可见性真变化时才调
+// 对应的窗口 API，静止时零调用、零重绘。
+#[derive(Default, Clone, Copy, PartialEq)]
+struct AppliedOverlay {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    visible: bool,
+}
+
 #[derive(Default)]
 struct AppState {
     bounds: Mutex<ContentBounds>,
+    bounds_applied: Mutex<Option<(i32, i32, u32, u32, bool)>>,
     music: Mutex<OverlayState>,
     dropdown: Mutex<OverlayState>,
+    music_applied: Mutex<Option<AppliedOverlay>>,
+    dropdown_applied: Mutex<Option<AppliedOverlay>>,
     main_focused: Mutex<bool>,
+    last_main_size: Mutex<Option<(u32, u32)>>,
 }
 
 impl AppState {
@@ -54,27 +72,67 @@ fn overlay_slot<'a>(state: &'a AppState, kind: &str) -> Option<&'a Mutex<Overlay
     }
 }
 
+fn applied_slot<'a>(state: &'a AppState, kind: &str) -> Option<&'a Mutex<Option<AppliedOverlay>>> {
+    match kind {
+        "music" => Some(&state.music_applied),
+        "dropdown" => Some(&state.dropdown_applied),
+        _ => None,
+    }
+}
+
 fn apply_overlay(app: &AppHandle, kind: &str) {
     let state = app.state::<AppState>();
-    let Some(slot) = overlay_slot(&state, kind) else { return };
+    let (Some(slot), Some(applied_slot)) = (overlay_slot(&state, kind), applied_slot(&state, kind))
+    else {
+        return;
+    };
     let o = *slot.lock().unwrap();
     let (Some(main), Some(win)) = (app.get_window("main"), app.get_webview_window(kind)) else {
         return;
     };
     let focused = *state.main_focused.lock().unwrap();
     let minimized = main.is_minimized().unwrap_or(false);
-    if !o.visible || minimized || !focused {
-        let _ = win.hide();
+    let want_visible = o.visible && !minimized && focused;
+    let mut applied = applied_slot.lock().unwrap();
+    if !want_visible {
+        // 只在从可见变隐藏时 hide 一次，之后静止零调用
+        if applied.map(|a| a.visible).unwrap_or(true) {
+            let _ = win.hide();
+            if let Some(a) = applied.as_mut() {
+                a.visible = false;
+            } else {
+                *applied = Some(AppliedOverlay { visible: false, ..Default::default() });
+            }
+        }
         return;
     }
     let Ok(inner) = main.inner_position() else { return };
     let scale = main.scale_factor().unwrap_or(1.0);
-    let _ = win.set_size(Size::Logical(LogicalSize::new(o.width.max(1.0), o.height.max(1.0))));
-    let _ = win.set_position(Position::Physical(PhysicalPosition::new(
-        inner.x + (o.x * scale).round() as i32,
-        inner.y + (o.y * scale).round() as i32,
-    )));
-    let _ = win.show();
+    let target = AppliedOverlay {
+        x: inner.x + (o.x * scale).round() as i32,
+        y: inner.y + (o.y * scale).round() as i32,
+        width: (o.width.max(1.0) * scale).round() as u32,
+        height: (o.height.max(1.0) * scale).round() as u32,
+        visible: true,
+    };
+    let prev = *applied;
+    if prev == Some(target) {
+        return; // 位置/尺寸/可见性都没变：不碰窗口，避免 DWM 重合成频闪
+    }
+    // 尺寸与位置分开判：主窗口移动时只 set_position，不 resize、不 show
+    if prev.map(|a| (a.width, a.height)) != Some((target.width, target.height)) {
+        let _ = win.set_size(Size::Logical(LogicalSize::new(
+            o.width.max(1.0),
+            o.height.max(1.0),
+        )));
+    }
+    if prev.map(|a| (a.x, a.y)) != Some((target.x, target.y)) {
+        let _ = win.set_position(Position::Physical(PhysicalPosition::new(target.x, target.y)));
+    }
+    if !prev.map(|a| a.visible).unwrap_or(false) {
+        let _ = win.show();
+    }
+    *applied = Some(target);
 }
 
 #[tauri::command]
@@ -236,6 +294,22 @@ fn content_set_bounds(
         let mut b = state.bounds.lock().unwrap();
         *b = ContentBounds { x, y, width, height, visible };
     }
+    // 与覆盖层同样的去重：ResizeObserver/窗口 resize/状态变化会重复
+    // 上报相同边界，无条件 set_position/set_size/show 会让网页层闪。
+    let key = (
+        x.round() as i32,
+        y.round() as i32,
+        width.max(1.0).round() as u32,
+        height.max(1.0).round() as u32,
+        visible,
+    );
+    {
+        let mut applied = state.bounds_applied.lock().unwrap();
+        if *applied == Some(key) {
+            return;
+        }
+        *applied = Some(key);
+    }
     if let Some(wv) = app.get_webview("content") {
         let _ = wv.set_position(Position::Logical(LogicalPosition::new(x, y)));
         let _ = wv.set_size(Size::Logical(LogicalSize::new(width.max(1.0), height.max(1.0))));
@@ -382,16 +456,23 @@ pub fn run() {
                 WindowEvent::Moved(_) | WindowEvent::Resized(_) if window.label() == "main" => {
                     apply_overlay(app, "music");
                     apply_overlay(app, "dropdown");
+                    // 只在尺寸真变化时通知音乐层（移动窗口不发），
+                    // 免得它重算位置再上报、和定位同步互相触发。
                     if let Ok(size) = window.inner_size() {
-                        let scale = window.scale_factor().unwrap_or(1.0);
-                        let _ = app.emit_to(
-                            "music",
-                            "main-size",
-                            serde_json::json!({
-                                "w": size.width as f64 / scale,
-                                "h": size.height as f64 / scale,
-                            }),
-                        );
+                        let state = app.state::<AppState>();
+                        let mut last = state.last_main_size.lock().unwrap();
+                        if *last != Some((size.width, size.height)) {
+                            *last = Some((size.width, size.height));
+                            let scale = window.scale_factor().unwrap_or(1.0);
+                            let _ = app.emit_to(
+                                "music",
+                                "main-size",
+                                serde_json::json!({
+                                    "w": size.width as f64 / scale,
+                                    "h": size.height as f64 / scale,
+                                }),
+                            );
+                        }
                     }
                 }
                 WindowEvent::Focused(focused) if window.label() == "main" => {

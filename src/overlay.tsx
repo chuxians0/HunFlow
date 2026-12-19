@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import MusicWidget from './MusicWidget'
 import { Favicon } from './Favicon'
@@ -19,6 +19,26 @@ async function emitToMain(event: string, payload: unknown) {
 function MusicOverlay() {
   const [settings, setSettings] = useState<Settings>(loadSettings)
   const [mainSize, setMainSize] = useState({ w: 1440, h: 900 })
+  // 定位上报去重 + rAF 合并：相同位置/尺寸不重复 invoke，拖动时一帧最多
+  // 一次。v0.1.2 每次上报 Rust 都无条件 set_size/set_position/show，
+  // 透明窗被 DWM 反复重合成，是频闪来源之一。
+  const lastReport = useRef('')
+  const pendingReport = useRef<number | null>(null)
+  const report = (x: number, y: number, w: number, h: number, visible: boolean) => {
+    if (!inTauri) return
+    const key = [x, y, w, h, visible].join(',')
+    if (key === lastReport.current) return
+    lastReport.current = key
+    if (pendingReport.current !== null) return
+    pendingReport.current = requestAnimationFrame(() => {
+      pendingReport.current = null
+      const [lx, ly, lw, lh, lv] = lastReport.current.split(',')
+      invoke('overlay_set', {
+        kind: 'music', x: Number(lx), y: Number(ly),
+        width: Number(lw), height: Number(lh), visible: lv === 'true',
+      }).catch(() => {})
+    })
+  }
 
   useEffect(() => {
     document.body.style.background = 'transparent'
@@ -26,8 +46,8 @@ function MusicOverlay() {
     const uns: (() => void)[] = []
     ;(async () => {
       const { listen } = await import('@tauri-apps/api/event')
-      uns.push(await listen<Settings>('settings-changed', (e) => setSettings(e.payload)))
-      uns.push(await listen<{ w: number; h: number }>('main-size', (e) => setMainSize(e.payload)))
+      uns.push(await listen<Settings>('settings-changed', (e) => setSettings((prev) => (JSON.stringify(prev) === JSON.stringify(e.payload) ? prev : e.payload))))
+      uns.push(await listen<{ w: number; h: number }>('main-size', (e) => setMainSize((prev) => (prev.w === e.payload.w && prev.h === e.payload.h ? prev : e.payload))))
       // 请主窗口报一次当前尺寸，免得初始位置按默认尺寸算
       emitToMain('music-ready', {})
     })()
@@ -39,9 +59,7 @@ function MusicOverlay() {
       settings={settings}
       mainSize={mainSize}
       openUrl={(url, title) => emitToMain('open-url', { url, title })}
-      report={(x, y, w, h, visible) => {
-        if (inTauri) invoke('overlay_set', { kind: 'music', x, y, width: w, height: h, visible }).catch(() => {})
-      }}
+      report={report}
     />
   )
 }

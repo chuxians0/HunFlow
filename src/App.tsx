@@ -62,7 +62,14 @@ export default function App() {
   // 设置变化同步给音乐覆盖层；主窗口尺寸同步给它算拖动边界
   useEffect(() => { emitTo('music', 'settings-changed', settings) }, [settings, emitTo])
   useEffect(() => {
-    const send = () => emitTo('music', 'main-size', { w: window.innerWidth, h: window.innerHeight })
+    // 尺寸没变不重复发，免得音乐层重算位置再上报、互相触发重绘
+    let last = ''
+    const send = () => {
+      const key = `${window.innerWidth}x${window.innerHeight}`
+      if (key === last) return
+      last = key
+      emitTo('music', 'main-size', { w: window.innerWidth, h: window.innerHeight })
+    }
     send()
     window.addEventListener('resize', send)
     return () => window.removeEventListener('resize', send)
@@ -110,14 +117,19 @@ export default function App() {
   // v0.1.2 的 bug：设置打开时中间区域已卸载、ref 为空就提前 return，
   // 隐藏命令根本没发出去，网页层一直挡在设置前面。现在先判隐藏再取区域。
   // 音乐/下拉已是覆盖层浮在网页上，网页区不再内缩让位、不留白。
+  const lastBounds = useRef('')
   const syncBounds = useCallback(() => {
     if (!inTauri) return
-    if (settingsOpen || !active?.url || !contentRef.current) {
-      invoke('content_set_bounds', { x: 0, y: 0, width: 1, height: 1, visible: false }).catch(() => {})
-      return
-    }
-    const r = contentRef.current.getBoundingClientRect()
-    invoke('content_set_bounds', { x: r.x, y: r.y, width: r.width, height: r.height, visible: true }).catch(() => {})
+    const args = settingsOpen || !active?.url || !contentRef.current
+      ? { x: 0, y: 0, width: 1, height: 1, visible: false }
+      : (() => {
+          const r = contentRef.current!.getBoundingClientRect()
+          return { x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height), visible: true }
+        })()
+    const key = JSON.stringify(args)
+    if (key === lastBounds.current) return // 边界没变不重复调用，防网页层闪
+    lastBounds.current = key
+    invoke('content_set_bounds', args).catch(() => {})
   }, [settingsOpen, active?.url])
 
   useEffect(() => {
@@ -653,8 +665,8 @@ function SettingsPage(props: {
               {(props.bookmarks?.notes || []).map((n, i) => <p key={i} className="py-1 text-[13px] text-neutral-400">{n}</p>)}
             </Card>
             <Card title="音乐组件">
-              <Row title="显示音乐组件" desc="液态玻璃组件，内嵌在主窗口里，可拖到窗口任意位置"><Switch on={s.musicEnabled} onChange={(v) => update({ musicEnabled: v })} /></Row>
-              <Row title="液态玻璃强度" desc="太透看不清歌词就往左调实一点">
+              <Row title="显示音乐组件" desc="稳定磨砂卡片，浮在网页之上，可拖到窗口任意位置"><Switch on={s.musicEnabled} onChange={(v) => update({ musicEnabled: v })} /></Row>
+              <Row title="音乐卡片透明度" desc="往右更透、往左更实，歌词始终看得清">
                 <input type="range" min={0} max={1} step={0.05} value={s.glassIntensity} onChange={(e) => update({ glassIntensity: Number(e.target.value) })} className="w-44 accent-neutral-900" />
               </Row>
             </Card>
@@ -720,8 +732,8 @@ function SettingsPage(props: {
           </>}
 
           {page === '关于' && <>
-            <Card title="混流 HunFlow" desc="极简标签页软件：左侧标签、收藏行自动隐藏、程序内打开网站、液态玻璃音乐组件。">
-              <Row title="版本"><span className="mono text-sm">v0.1.2</span></Row>
+            <Card title="混流 HunFlow" desc="极简标签页软件：左侧标签、收藏行自动隐藏、程序内打开网站、稳定音乐组件。">
+              <Row title="版本"><span className="mono text-sm">v0.1.3</span></Row>
               <Row title="名字" desc="混流 HunFlow，以混屿的「混」起名"><span /></Row>
               <Row title="归属"><span className="text-sm">© 2026 混屿工作室 · chuxians</span></Row>
               <Row title="说明" desc="个人开源项目，完全免费。收费卖本工具的一律是骗子，请只从官方仓库下载。"><span /></Row>
