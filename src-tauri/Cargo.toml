@@ -1,6 +1,6 @@
 [package]
 name = "hunflow"
-version = "0.1.7"
+version = "0.1.8"
 description = "混流 HunFlow- 极简标签页软件"
 authors = ["chuxians0"]
 edition = "2021"
