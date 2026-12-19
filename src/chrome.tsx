@@ -544,14 +544,33 @@ function ChromeLayer({ kind }: { kind: string }) {
     if (!inTauri) return
     let cancelled = false
     const uns: (() => void)[] = []
+    let gotState = false
+    let reportTimer: ReturnType<typeof setInterval> | undefined
     ;(async () => {
       const { listen } = await import('@tauri-apps/api/event')
-      const un = await listen<ChromeState>('chrome-state', (e) => setState(e.payload))
+      const un = await listen<ChromeState>('chrome-state', (e) => {
+        gotState = true
+        if (reportTimer) clearInterval(reportTimer)
+        setState(e.payload)
+      })
       if (cancelled) { un(); return }
       uns.push(un)
-      await emitTo('main', 'chrome-ready', { kind })
+      // v0.2.4：就绪只发一次会被主界面异步注册监听错过，图层明明
+      // 已显示却被看门狗判未就绪并重载。改：收到索取就重报；
+      // 收到主界面状态前每 2 秒重报一次（最多约 30 秒）。
+      const report = () => emitTo('main', 'chrome-ready', { kind })
+      const un2 = await listen('chrome-ready-request', () => report())
+      if (cancelled) { un2(); return }
+      uns.push(un2)
+      await report()
+      let n = 0
+      reportTimer = setInterval(() => {
+        n += 1
+        if (gotState || n > 15) { if (reportTimer) clearInterval(reportTimer); return }
+        report()
+      }, 2000)
     })()
-    return () => { cancelled = true; uns.forEach((u) => u()) }
+    return () => { cancelled = true; if (reportTimer) clearInterval(reportTimer); uns.forEach((u) => u()) }
   }, [kind])
 
   const cb: ChromeCallbacks = {

@@ -72,6 +72,7 @@ export default function App() {
   const [navError, setNavError] = useState<string | null>(null)
   // 图层看门狗：3 秒未就绪自动重试，8 秒仍失败主界面报错给重试按钮
   const readyKinds = useRef(new Set<string>())
+  const [layoutTick, setLayoutTick] = useState(0)
   const [layerError, setLayerError] = useState<string | null>(
     () => new URLSearchParams(location.search).has('seed-layer-fail') ? '顶部/底部图层加载失败（种子演示）。' : null)
   const bootAt = useRef(Date.now())
@@ -109,6 +110,8 @@ export default function App() {
     }
     setPooledIds([...pool.keys()])
   }, [])
+  const settingsRef = useRef(settings)
+  settingsRef.current = settings
   const [account, setAccount] = useState<AccountState>(loadAccountCache)
   const accountRef = useRef(account)
   accountRef.current = account
@@ -773,32 +776,48 @@ export default function App() {
       }
       apply(0)
     }
-  }, [stage, heights, rootSize, settingsOpen, active?.url, active?.id, pooledIds, bookmarkVisible, settings.musicEnabled, playlistOpen, settings.winBtnPos, settings.winBtnStyle])
+  }, [stage, heights, rootSize, settingsOpen, active?.url, active?.id, pooledIds, bookmarkVisible, settings.musicEnabled, playlistOpen, settings.winBtnPos, settings.winBtnStyle, layoutTick])
 
-  // 图层看门狗：启动 3 秒检查 search/corner/music 就绪，缺失则 force
-  // 重定位 + 重载图层页面；8 秒仍缺失在主界面显示错误与重试按钮。
+  // 图层看门狗（v0.2.4 优化）：真机日志显示图层 3-8 秒轮流未就绪，
+  // 旧版 3 秒就把全部图层重载，已就绪的也被打回重来、互相拖慢，
+  // music 甚至等到用户点重试才就绪。根因叠加：图层 chrome-ready
+  // 只发一次，主界面监听注册是异步的，赶在注册前发的就绪事件丢失，
+  // 图层其实已显示却被判未就绪。
+  // 新策略：① 主界面周期向图层索取就绪（chrome-ready-request），
+  // 图层收到重报，就绪判定以收到回报为准、不靠一次性事件；
+  // ② 4 秒未就绪只强制重定位+索取回报，不重载（图层已创建且
+  // 可见时重载只会拖慢）；③ 10 秒仍未就绪才只重载缺失的那几个；
+  // ④ 20 秒仍缺失才报错给重试。图层 setup 已按默认布局显示，
+  // 就绪回报慢不等于界面空白，不再 8 秒就弹红横幅吓人。
   useEffect(() => {
     if (!inTauri) return
     logBoot('主界面挂载，等待图层就绪')
     const need = settings.musicEnabled ? ['search', 'corner', 'music'] : ['search', 'corner']
-    const retry = () => {
-      lastLayout.current = ''
-      invoke('reload_chrome_layers').catch(() => {})
-      logBoot('看门狗重试：重载图层并强制重定位')
-    }
+    const missing = () => need.filter((k) => !readyKinds.current.has(k))
+    const askReady = () => { for (const k of need) emitTo(k, 'chrome-ready-request', {}) }
+    askReady()
+    const askTimer = setInterval(() => { if (missing().length) askReady() }, 2000)
     const t1 = setTimeout(() => {
-      const missing = need.filter((k) => !readyKinds.current.has(k))
-      logBoot(missing.length ? `3秒检查：图层未就绪 ${missing.join(',')}` : '3秒检查：图层全部就绪')
-      if (missing.length) retry()
-    }, 3000)
+      const m = missing()
+      logBoot(m.length ? `4秒检查：图层未回报就绪 ${m.join(',')}（只重定位不重载）` : '4秒检查：图层全部就绪')
+      if (m.length) { lastLayout.current = ''; setLayoutTick((t) => t + 1); askReady(); broadcast(true) }
+    }, 4000)
     const t2 = setTimeout(() => {
-      const missing = need.filter((k) => !readyKinds.current.has(k))
-      if (missing.length) {
-        logBoot(`8秒检查：图层仍未就绪 ${missing.join(',')}`)
-        setLayerError(`顶部/底部图层加载失败（${missing.join('、')}），点重试恢复；详情在设置→关于的启动日志。`)
+      const m = missing()
+      if (m.length) {
+        logBoot(`10秒检查：图层仍未就绪 ${m.join(',')}，只重载缺失图层`)
+        invoke('reload_chrome_layers', { kinds: m }).catch(() => {})
       }
-    }, 8000)
-    return () => { clearTimeout(t1); clearTimeout(t2) }
+    }, 10000)
+    const t3 = setTimeout(() => {
+      const m = missing()
+      if (m.length) {
+        logBoot(`20秒检查：图层仍未就绪 ${m.join(',')}`)
+        setLayerError(`顶部/底部图层加载失败（${m.join('、')}），点重试恢复；详情在设置→关于的启动日志。`)
+      }
+    }, 20000)
+    const stopAsk = setTimeout(() => clearInterval(askTimer), 30000)
+    return () => { clearInterval(askTimer); clearTimeout(t1); clearTimeout(t2); clearTimeout(t3); clearTimeout(stopAsk) }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
@@ -866,9 +885,11 @@ export default function App() {
       }))
       reg(await listen<{ kind?: string }>('chrome-ready', (e) => {
         if (e.payload?.kind) {
+          const first = !readyKinds.current.has(e.payload.kind)
           readyKinds.current.add(e.payload.kind)
-          logBoot(`图层 ${e.payload.kind} 就绪`)
-          if (['search', 'corner', 'music'].every((k) => readyKinds.current.has(k))) setLayerError(null)
+          if (first) logBoot(`图层 ${e.payload.kind} 就绪`)
+          const need = settingsRef.current.musicEnabled ? ['search', 'corner', 'music'] : ['search', 'corner']
+          if (need.every((k) => readyKinds.current.has(k))) setLayerError(null)
         }
         broadcast(true)
       }))
@@ -1261,12 +1282,12 @@ export default function App() {
                   setLayerError(null)
                   readyKinds.current.clear()
                   lastLayout.current = ''
-                  if (inTauri) invoke('reload_chrome_layers').catch(() => {})
+                  if (inTauri) invoke('reload_chrome_layers', { kinds: null }).catch(() => {})
                   logBoot('用户点重试：重载图层')
                   setTimeout(() => {
                     const missing = (settings.musicEnabled ? ['search', 'corner', 'music'] : ['search', 'corner']).filter((k) => !readyKinds.current.has(k))
                     if (missing.length) setLayerError(`图层仍未恢复（${missing.join('、')}），请把设置→关于的启动日志发给开发者。`)
-                  }, 5000)
+                  }, 8000)
                 }}>重试</button>
             </div>
           )}

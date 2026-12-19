@@ -64,11 +64,19 @@ fn read_startup_log(app: AppHandle) -> String {
     let lines: Vec<&str> = text.lines().collect();
     lines[lines.len().saturating_sub(200)..].join("\n")
 }
-/// 图层看门狗重试：重载图层页面（JS 卡死/未就绪时恢复）
+/// 图层看门狗重试：重载图层页面（JS 卡死/未就绪时恢复）。
+/// v0.2.4：只重载传入的缺失图层（kinds 为空/null 才全部重载，
+/// 用户点重试时用）。旧版一个图层慢就全部重载，已就绪图层被
+/// 打回重来，真机 3-8 秒轮流未就绪、越重载越慢。
 #[tauri::command]
-fn reload_chrome_layers(app: AppHandle) -> Result<(), String> {
-    log_line(&app, "看门狗：重载浮层图层页面");
-    for kind in ["search", "bookmark", "corner", "music", "playlist"] {
+fn reload_chrome_layers(app: AppHandle, kinds: Option<Vec<String>>) -> Result<(), String> {
+    let targets: Vec<String> = match kinds {
+        Some(k) if !k.is_empty() => k,
+        _ => ["search", "bookmark", "corner", "music", "playlist"]
+            .iter().map(|s| s.to_string()).collect(),
+    };
+    log_line(&app, &format!("看门狗：重载浮层图层页面 {}", targets.join(",")));
+    for kind in &targets {
         if let Some(wv) = app.get_webview(kind) {
             let _ = wv.eval("location.reload()");
         } else {
@@ -1460,11 +1468,65 @@ fn cookie_header_for(app: &AppHandle, urls: &[&str]) -> String {
 }
 
 fn unescape_html_json(s: &str) -> String {
-    s.replace("\\u003d", "=")
-        .replace("\\u0026", "&")
-        .replace("\\/", "/")
-        .replace("&amp;", "&")
-        .replace("\\\"", "\"")
+    // v0.2.4 根因之一：旧版只解 \\u003d/\\u0026 等几个写死转义。
+    // Google WIZ 数据块里邮箱的 @ 常写成 \\u0040、头像 URL 的
+    // / 写成 \\u002f 或 \\/，旧版解不出来，find_email 找不到邮箱，
+    // myaccount 明明 HTTP 200 却判「没解析到」。改通用解码：
+    // \\uXXXX、\\xXX、\\/、\\&quot; 等 HTML 实体一并处理。
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let n = bytes[i + 1];
+            if n == b'u' && i + 5 < bytes.len() {
+                if let Ok(code) =
+                    u32::from_str_radix(&s[i + 2..i + 6], 16)
+                {
+                    if let Some(ch) = char::from_u32(code) {
+                        out.push(ch);
+                        i += 6;
+                        continue;
+                    }
+                }
+            }
+            if n == b'x' && i + 3 < bytes.len() {
+                if let Ok(code) =
+                    u32::from_str_radix(&s[i + 2..i + 4], 16)
+                {
+                    if let Some(ch) = char::from_u32(code) {
+                        out.push(ch);
+                        i += 4;
+                        continue;
+                    }
+                }
+            }
+            match n {
+                b'/' => { out.push('/'); i += 2; continue; }
+                b'"' => { out.push('"'); i += 2; continue; }
+                b'\'' => { out.push('\''); i += 2; continue; }
+                b'n' => { out.push('\n'); i += 2; continue; }
+                b't' => { out.push('\t'); i += 2; continue; }
+                b'r' => { out.push('\r'); i += 2; continue; }
+                _ => {}
+            }
+        }
+        // 按 UTF-8 字符推进，避免切碎中文
+        let ch_len = utf8_len(bytes[i]);
+        let end = (i + ch_len).min(bytes.len());
+        out.push_str(&s[i..end]);
+        i = end;
+    }
+    out.replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+}
+
+fn utf8_len(b: u8) -> usize {
+    if b < 0x80 { 1 } else if b >> 5 == 0b110 { 2 }
+    else if b >> 4 == 0b1110 { 3 } else if b >> 3 == 0b11110 { 4 } else { 1 }
 }
 
 /// 从 HTML/JSON 文本里找第一个邮箱
@@ -1510,6 +1572,180 @@ fn json_str_value(text: &str, key: &str) -> Option<String> {
     if v.is_empty() { None } else { Some(v) }
 }
 
+/// 全部邮箱候选（去重保序）。myaccount 页面里可能混有支持邮箱、
+/// 示例邮箱；挑出现次数最多、且像个人账号的那个。
+fn find_all_emails(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut out: Vec<String> = vec![];
+    for (i, &b) in bytes.iter().enumerate() {
+        if b != b'@' { continue; }
+        let mut start = i;
+        while start > 0 {
+            let c = bytes[start - 1] as char;
+            if c.is_ascii_alphanumeric() || "._%+-".contains(c) { start -= 1; } else { break; }
+        }
+        let mut end = i + 1;
+        while end < bytes.len() {
+            let c = bytes[end] as char;
+            if c.is_ascii_alphanumeric() || ".-".contains(c) { end += 1; } else { break; }
+        }
+        let cand = text[start..end].trim_end_matches(['.', '-']).to_lowercase();
+        let (local, domain) = match cand.split_once('@') {
+            Some(v) => v,
+            None => continue,
+        };
+        let tld_ok = domain.rsplit('.').next()
+            .map(|t| t.len() >= 2 && t.chars().all(|c| c.is_ascii_alphabetic()))
+            .unwrap_or(false);
+        if local.is_empty() || !domain.contains('.') || !tld_ok { continue; }
+        if ["noreply", "no-reply", "support", "example", "privacy", "abuse"]
+            .iter().any(|k| local.contains(k)) { continue; }
+        if domain.ends_with("google.com") && local != "gmail" && !cand.ends_with("@gmail.com") {
+            // accounts.google.com 之类域名拼出的假邮箱跳过；gmail 本身保留
+            if domain != "gmail.com" && domain != "googlemail.com" { continue; }
+        }
+        if !out.contains(&cand) { out.push(cand); }
+    }
+    out
+}
+
+fn pick_email(text: &str) -> Option<String> {
+    let cands = find_all_emails(text);
+    // 出现次数最多优先；并列时 gmail/googlemail 优先
+    cands.into_iter().max_by_key(|e| {
+        let n = text.matches(e.as_str()).count();
+        let bonus = if e.ends_with("@gmail.com") || e.ends_with("@googlemail.com") { 3 } else { 0 };
+        n + bonus
+    })
+}
+
+/// 在邮箱出现位置附近找显示名：Google 页头 aria-label 形如
+/// 「Google 账号：名字 (邮箱)」/「Google Account: Name (email)」；
+/// WIZ 数据块形如 ["名字","邮箱",...] 或 ["邮箱","名字"]。
+fn name_near_email(text: &str, email: &str) -> Option<String> {
+    let valid = |n: &str| -> Option<String> {
+        let n = n.trim().trim_matches(['"', '\'', '(', ')', '（', '）', ':', '：', ',', ' ']);
+        if n.is_empty() || n.contains('@') || n.chars().count() > 40 { return None; }
+        if n.contains("Google") && (n.contains("账号") || n.contains("Account")) { return None; }
+        if n.starts_with("http") || n.contains('<') || n.contains('>') { return None; }
+        // JSON 键名/字段名不是显示名
+        if ["email","name","id","url","type","value","key","data","null","true","false",
+            "displayname","givenname","familyname","photo","avatar","profile"]
+            .contains(&n.to_lowercase().as_str()) { return None; }
+        Some(n.to_string())
+    };
+    let mut from = 0;
+    while let Some(rel) = text[from..].find(email) {
+        let pos = from + rel;
+        // 往前 300 字节窗口（对齐字符边界）
+        let mut ws = pos.saturating_sub(300);
+        while ws < pos && !text.is_char_boundary(ws) { ws += 1; }
+        let before = &text[ws..pos];
+        // aria-label 模式：取最后一个冒号后的文本
+        if before.contains("aria-label") || before.contains("Google 账号") || before.contains("Google Account") {
+            if let Some(seg) = before.rsplit([':', '：']).next() {
+                if let Some(n) = valid(seg) { return Some(n); }
+            }
+        }
+        // JSON 数组模式：邮箱前一个带引号字符串
+        if let Some(q2) = before.rfind('"') {
+            if let Some(q1) = before[..q2].rfind('"') {
+                if let Some(n) = valid(&before[q1 + 1..q2]) { return Some(n); }
+            }
+        }
+        // 邮箱后一个带引号字符串
+        let after_start = pos + email.len();
+        let mut we = (after_start + 200).min(text.len());
+        while we > after_start && !text.is_char_boundary(we) { we -= 1; }
+        let after = &text[after_start..we];
+        if let Some(q1) = after.find('"') {
+            if let Some(q2) = after[q1 + 1..].find('"') {
+                if let Some(n) = valid(&after[q1 + 1..q1 + 1 + q2]) { return Some(n); }
+            }
+        }
+        from = pos + email.len();
+        if from >= text.len() { break; }
+    }
+    None
+}
+
+/// 提取 lh3 头像：优先 /a/ /a-/ 个人头像路径，跳过 default-user；
+/// 只剥尾部尺寸参数（=s96-c 之类），不误切 token。
+fn extract_avatar(text: &str) -> Option<String> {
+    let mut fallback: Option<String> = None;
+    let mut from = 0;
+    while let Some(rel) = text[from..].find("https://lh3.googleusercontent.com/") {
+        let i = from + rel;
+        let rest = &text[i..];
+        let end = rest.find(|c: char| c == '"' || c == '\'' || c == '<' || c == '>' || c.is_whitespace() || c == ')')
+            .unwrap_or(rest.len());
+        let mut av = rest[..end].trim_end_matches(['\\', ',']).to_string();
+        if let Some(eq) = av.rfind('=') {
+            let suffix = &av[eq + 1..];
+            // 尺寸参数形如 s96-c / w192-h192 / s64
+            if suffix.len() <= 24 && suffix.chars().next().map(|c| "swh".contains(c)).unwrap_or(false)
+                && suffix.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+                av.truncate(eq);
+            }
+        }
+        if !av.contains("default-user") && av.len() > 40 {
+            if av.contains("/a/") || av.contains("/a-/") || av.contains("/ogw/") {
+                return Some(format!("{av}=s96-c"));
+            }
+            if fallback.is_none() { fallback = Some(format!("{av}=s96-c")); }
+        }
+        from = i + 10;
+        if from >= text.len() { break; }
+    }
+    fallback
+}
+
+/// myaccount 页面解析：返回 (名字, 邮箱, 头像, 诊断串)。
+/// 诊断只记是否提取到与候选数，不记完整邮箱/名字进日志。
+fn parse_google_page(html: &str) -> (String, String, Option<String>, String) {
+    let clean = unescape_html_json(html);
+    let email = pick_email(&clean).unwrap_or_default();
+    let avatar = extract_avatar(&clean);
+    let mut name = String::new();
+    let mut name_src = "无";
+    if !email.is_empty() {
+        if let Some(n) = name_near_email(&clean, &email) { name = n; name_src = "邮箱邻近"; }
+    }
+    if name.is_empty() {
+        for key in ["displayName", "name", "fullName", "givenName"] {
+            if let Some(n) = json_str_value(&clean, key)
+                .filter(|n| !n.contains('@') && n.chars().count() <= 40 && !n.contains('<')) {
+                name = n; name_src = "JSON字段"; break;
+            }
+        }
+    }
+    if name.is_empty() {
+        // og:title / <title> 兜底（去掉站点后缀）
+        for pat in ["property=\"og:title\" content=\"", "<title>"] {
+            if let Some(i) = clean.find(pat) {
+                let rest = &clean[i + pat.len()..];
+                let end = rest.find(['"', '<']).unwrap_or(rest.len());
+                let t = rest[..end].split(['|', '-', '–']).next().unwrap_or("").trim();
+                if !t.is_empty() && !t.contains("Google") && t.chars().count() <= 40 {
+                    name = t.to_string(); name_src = "标题"; break;
+                }
+            }
+        }
+    }
+    if name.is_empty() && !email.is_empty() {
+        name = email.split('@').next().unwrap_or("").to_string();
+        name_src = "邮箱前缀";
+    }
+    let diag = format!(
+        "邮箱{} 名字{}({}) 头像{} 邮箱候选{}个",
+        if email.is_empty() { "未提取" } else { "已提取" },
+        if name.is_empty() { "未提取" } else { "已提取" }, name_src,
+        if avatar.is_some() { "已提取" } else { "未提取" },
+        find_all_emails(&clean).len(),
+    );
+    (name, email, avatar, diag)
+}
+
 async fn google_profile_once(app: &AppHandle) -> AccountProfile {
     let mut p = AccountProfile {
         provider: "google".into(),
@@ -1547,15 +1783,21 @@ async fn google_profile_once(app: &AppHandle) -> AccountProfile {
             return p;
         }
     };
-    // 路线一：ListAccounts（Chromium 账号列表接口）
+    // 路线一：ListAccounts（Chromium 账号列表接口）。
+    // v0.2.4 根因：旧版用 GET 请求，真机两次 HTTP 400。Chromium 实际
+    // 发的是 POST（Content-Length 1、Origin https://www.google.com、
+    // Content-Type application/x-www-form-urlencoded），改按此发。
     for url in [
         "https://accounts.google.com/ListAccounts?gpsia=1&source=ChromiumBrowser&json=standard",
         "https://accounts.google.com/ListAccounts?listAccounts=0&json=standard",
     ] {
         if let Ok(resp) = client
-            .get(url)
+            .post(url)
             .header("Cookie", &cookie)
+            .header("Origin", "https://www.google.com")
             .header("Referer", "https://www.google.com/")
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(" ")
             .send()
             .await
         {
@@ -1575,7 +1817,7 @@ async fn google_profile_once(app: &AppHandle) -> AccountProfile {
                         let email = acct.get(3).and_then(|x| x.as_str()).unwrap_or("");
                         let avatar = acct.get(4).and_then(|x| x.as_str());
                         if !email.is_empty() {
-                            log_line(app, "账号检测 Google：ListAccounts 解析成功");
+                            log_line(app, "账号检测 Google：ListAccounts 解析成功（名字/邮箱/头像已提取）");
                             p.logged_in = true;
                             p.name = name.to_string();
                             p.email = email.to_string();
@@ -1602,30 +1844,30 @@ async fn google_profile_once(app: &AppHandle) -> AccountProfile {
             log_line(app, &format!(
                 "账号检测 Google myaccount：HTTP {status}，最终地址 {}，响应 {} 字节",
                 final_url.split('?').next().unwrap_or(""), text.len()));
-            if final_url.contains("accounts.google.com") || text.contains("ServiceLogin") {
+            // v0.2.4 根因：旧版只要页面含 "ServiceLogin" 字样就判登录
+            // 失效。已登录的 myaccount 页面脚本/链接里也含这个词，
+            // 真机 HTTP 200、1.33MB 却被误判，右上角一直未登录。
+            // 只以最终地址跳到 accounts.google.com 登录页为准。
+            if final_url.contains("accounts.google.com") {
                 p.error = Some("Google 登录已失效，请重新登录".into());
                 return p;
             }
-            let clean = unescape_html_json(&text);
-            if let Some(email) = find_email(&clean) {
-                log_line(app, "账号检测 Google：myaccount 解析成功");
+            let (name, email, avatar, diag) = parse_google_page(&text);
+            log_line(app, &format!("账号检测 Google myaccount 解析：{diag}"));
+            if !email.is_empty() || (!name.is_empty() && avatar.is_some()) {
                 p.logged_in = true;
-                p.email = email.clone();
-                p.name = json_str_value(&clean, "name")
-                    .filter(|n| !n.contains('@') && n.len() < 60)
-                    .unwrap_or_else(|| email.split('@').next().unwrap_or("").to_string());
-                if let Some(i) = clean.find("https://lh3.googleusercontent.com/") {
-                    let rest = &clean[i..];
-                    let end = rest
-                        .find(|c: char| c == '"' || c == '\'' || c == '<' || c.is_whitespace())
-                        .unwrap_or(rest.len());
-                    let mut av = rest[..end].to_string();
-                    // 统一成小尺寸头像，避免原图过大
-                    if let Some(eq) = av.rfind('=') {
-                        av.truncate(eq);
-                    }
-                    p.avatar = Some(format!("{av}=s96-c"));
-                }
+                p.name = if name.is_empty() { "Google 账号".into() } else { name };
+                p.email = email;
+                p.avatar = avatar;
+                return p;
+            }
+            // 已有登录 cookie 且 myaccount 200 未跳登录页，说明确实
+            // 已登录，只是资料没解析出来；如实显示已登录（无头像名字
+            // 用占位文案），不再误报未登录，诊断已落日志。
+            if status == 200 {
+                p.logged_in = true;
+                p.name = "Google 账号".into();
+                p.error = Some("已登录，但头像名字没解析出来，详情见启动日志".into());
                 return p;
             }
             p.error = Some("已登录但没解析到账号资料".into());
@@ -2074,5 +2316,29 @@ mod snss_tests {
     #[test]
     fn rejects_non_snss() {
         assert!(parse_snss_open_tabs(b"not a session file at all", "edge").is_empty());
+    }
+    #[test]
+    fn parses_myaccount_escaped_wiz_data() {
+        // 真机形态：邮箱 @ 写成 \u0040、头像斜杠转义、页面含 ServiceLogin 字样
+        let html = r#"<html><head><title>Google 账号</title></head><body>
+        <a aria-label="Google 账号：chen haoping (mischen2023\u0040gmail.com)" href="https://accounts.google.com/ServiceLogin?x=1">
+        <img src="https:\/\/lh3.googleusercontent.com\/a\/ACg8ocK1234567890abcdef=s96-c">
+        <script>AF_initDataCallback({data:[["chen haoping","mischen2023\u0040gmail.com","https://lh3.googleusercontent.com/a/ACg8ocK1234567890abcdef=s192-c"]]})</script>
+        </body></html>"#;
+        let (name, email, avatar, diag) = parse_google_page(html);
+        assert_eq!(email, "mischen2023@gmail.com", "{diag}");
+        assert_eq!(name, "chen haoping", "{diag}");
+        assert_eq!(avatar.as_deref(), Some("https://lh3.googleusercontent.com/a/ACg8ocK1234567890abcdef=s96-c"));
+    }
+
+    #[test]
+    fn parses_myaccount_json_fields_and_skips_support_email() {
+        let html = r#"{"displayName":"浩平","email":"haoping@example.org"}
+        联系 support@google.com 或 noreply@google.com
+        "https://lh3.googleusercontent.com/a-/ALV-UjVPreEBCPw4TstEZLnavq22uceFSCS3-KjAdHgnmyUfSA9hMKk=s64""#;
+        let (name, email, avatar, _diag) = parse_google_page(html);
+        assert_eq!(email, "haoping@example.org");
+        assert_eq!(name, "浩平");
+        assert!(avatar.unwrap().ends_with("=s96-c"));
     }
 }
