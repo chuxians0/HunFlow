@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  allSongs, emitTo, inTauri, invoke, loadAccountCache, loadMusic, loadSettings,
+  APP_VERSION, allSongs, emitTo, inTauri, invoke, loadAccountCache, loadMusic, loadSettings,
   resolveQishuiShare, saveAccountCache, saveMusic, saveSettings,
   emptyBrowserSync,
   type AccountProfile, type AccountState, type Bookmarks, type BrowserSyncState,
@@ -116,16 +116,29 @@ export default function App() {
     if (!inTauri || accountRef.current.fetching) return
     setAccount((a) => ({ ...a, fetching: true }))
     try {
-      const r = await invokeTimeout<{ google: AccountProfile; microsoft: AccountProfile }>('account_profiles', undefined, 12000)
-      const next: AccountState = { google: r.google, microsoft: r.microsoft, fetching: false }
+      // v0.2.3 根因：旧超时 12 秒比后端串行检测（ListAccounts 两条 +
+      // myaccount + 重试）还短，代理慢时前端先超时放弃、保留旧的
+      // 「未登录」缓存，真机已登录右上角却一直未登录。放宽到 35 秒，
+      // 且失败不覆盖已登录缓存。
+      const r = await invokeTimeout<{ google: AccountProfile; microsoft: AccountProfile }>('account_profiles', undefined, 35000)
+      const prev = accountRef.current
+      const keep = (oldP: AccountProfile | null, newP: AccountProfile) =>
+        !newP.loggedIn && oldP?.loggedIn ? oldP : newP
+      const next: AccountState = { google: keep(prev.google, r.google), microsoft: keep(prev.microsoft, r.microsoft), fetching: false }
       setAccount(next)
       saveAccountCache(next)
     } catch {
       setAccount((a) => ({ ...a, fetching: false }))
     }
   }, [])
-  // 启动先出界面，账号检测延后后台跑，不阻塞首屏
-  useEffect(() => { const t = setTimeout(fetchAccount, 6000); return () => clearTimeout(t) }, [fetchAccount])
+  // 启动先出界面，账号检测延后后台跑，不阻塞首屏；没检测到登录时
+  // 再补两次（代理晚启动、登录 cookie 刚写入时第二次常能通）
+  useEffect(() => {
+    const ts = [6000, 20000, 45000].map((ms) => setTimeout(() => {
+      if (!accountRef.current.google?.loggedIn) fetchAccount()
+    }, ms))
+    return () => ts.forEach(clearTimeout)
+  }, [fetchAccount])
   const [browserSync, setBrowserSync] = useState<BrowserSyncState>(emptyBrowserSync)
   const [cacheBytes, setCacheBytes] = useState<number | null>(null)
   const [cacheBanner, setCacheBanner] = useState(false)
@@ -1579,7 +1592,7 @@ function SettingsPage(props: {
 
         {page === '关于' && <>
           <Card title="混流 HunFlow" desc="JetBrains 岛屿风格的极简标签页软件：主面板访问资料，左侧标签，书签单行切换，音乐默认不开启。">
-            <Row title="版本"><span className="mono text-sm">v0.2.0</span></Row>
+            <Row title="版本"><span className="mono text-sm">v{APP_VERSION}</span></Row>
             <Row title="名字" desc="混流 HunFlow，以混屿的「混」起名"><span /></Row>
             <Row title="归属"><span className="text-sm">© 2026 混屿工作室 · chuxians</span></Row>
             <Row title="说明" desc="个人开源项目，完全免费。收费卖本工具的一律是骗子，请只从官方仓库下载。"><span /></Row>
