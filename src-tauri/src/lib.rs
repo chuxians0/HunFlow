@@ -431,6 +431,120 @@ pub struct SharedSong {
     pub soda_cache: bool,
 }
 
+
+// ---------- 统一 HTTP 客户端：走 Windows 系统代理 ----------
+// 浩平电脑用 v2rayN 系统代理：Chrome 走代理、直连 Google 被墙。
+// 旧版 reqwest 直连，账号资料请求直接失败报英文错。现在读取注册表
+// Internet Settings 的系统代理（ProxyEnable/ProxyServer/ProxyOverride），
+// 账号/网易云/汽水等所有外部请求统一走它；无系统代理时看环境变量。
+fn parse_proxy_server(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() { return None; }
+    // 形如 http=127.0.0.1:10809;https=127.0.0.1:10809;socks=127.0.0.1:10808
+    if raw.contains('=') {
+        for key in ["https", "http", "socks"] {
+            for part in raw.split(';') {
+                if let Some((k, v)) = part.split_once('=') {
+                    if k.trim().eq_ignore_ascii_case(key) && !v.trim().is_empty() {
+                        let v = v.trim();
+                        if v.contains("://") { return Some(v.to_string()); }
+                        let scheme = if key == "socks" { "socks5" } else { "http" };
+                        return Some(format!("{scheme}://{v}"));
+                    }
+                }
+            }
+        }
+        return None;
+    }
+    if raw.contains("://") { Some(raw.to_string()) } else { Some(format!("http://{raw}")) }
+}
+
+#[cfg(windows)]
+fn reg_query_value(name: &str) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = std::process::Command::new("reg")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            "/v", name,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with(name) {
+            // ProxyServer    REG_SZ    127.0.0.1:10809
+            let mut parts = line.split_whitespace();
+            let _ = parts.next(); // 值名
+            let _ = parts.next(); // REG_SZ / REG_DWORD
+            let value = parts.collect::<Vec<_>>().join(" ");
+            if !value.is_empty() { return Some(value); }
+        }
+    }
+    None
+}
+
+fn system_proxy() -> Option<(String, Option<String>)> {
+    #[cfg(windows)]
+    {
+        let enabled = reg_query_value("ProxyEnable")
+            .map(|v| v != "0x0" && v != "0")
+            .unwrap_or(false);
+        if enabled {
+            if let Some(server) = reg_query_value("ProxyServer") {
+                if let Some(url) = parse_proxy_server(&server) {
+                    let bypass = reg_query_value("ProxyOverride")
+                        .map(|v| v.replace(';', ","));
+                    return Some((url, bypass));
+                }
+            }
+        }
+    }
+    for key in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy"] {
+        if let Ok(v) = std::env::var(key) {
+            if let Some(url) = parse_proxy_server(&v) {
+                return Some((url, None));
+            }
+        }
+    }
+    None
+}
+
+fn http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
+    // 必须有超时：代理/网络不通时无超时请求能挂几分钟，界面一直转圈
+    let mut builder = reqwest::Client::builder()
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36")
+        .connect_timeout(std::time::Duration::from_secs(4))
+        .timeout(std::time::Duration::from_secs(timeout_secs));
+    if let Some((proxy_url, bypass)) = system_proxy() {
+        if let Ok(mut proxy) = reqwest::Proxy::all(&proxy_url) {
+            let no_proxy = bypass
+                .as_deref()
+                .and_then(reqwest::NoProxy::from_string)
+                .or_else(|| reqwest::NoProxy::from_string("localhost,127.0.0.1"));
+            proxy = proxy.no_proxy(no_proxy);
+            builder = builder.proxy(proxy);
+        }
+    }
+    builder.build().map_err(|_| "网络组件初始化失败，请重启混流再试".to_string())
+}
+
+/// 网络错误改人话：不露原始英文报错，说清大概率原因和下一步
+fn friendly_net_error(service: &str, e: &reqwest::Error) -> String {
+    if e.is_timeout() {
+        format!("连接{service}超时（网络或代理问题）：请确认代理软件已开启并启用系统代理，再点重新检测/重试。")
+    } else if e.is_connect() {
+        format!("连不上{service}（网络或代理问题）：请确认代理软件已开启并启用系统代理，再点重新检测/重试。")
+    } else if e.is_status() {
+        format!("{service}服务器返回异常，稍后再重试。")
+    } else {
+        format!("{service}请求失败（网络或代理问题），确认代理开启后重试。")
+    }
+}
+
 #[tauri::command]
 async fn resolve_qishui_share(url: String) -> Result<SharedSong, String> {
     let parsed: tauri::Url = url.parse().map_err(|e| format!("链接格式不对：{e}"))?;
@@ -438,22 +552,17 @@ async fn resolve_qishui_share(url: String) -> Result<SharedSong, String> {
     if !(host == "douyin.com" || host.ends_with(".douyin.com")) {
         return Err("只支持汽水音乐分享链接（qishui.douyin.com）".to_string());
     }
-    let client = reqwest::Client::builder()
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36")
-        .connect_timeout(std::time::Duration::from_secs(3))
-        .timeout(std::time::Duration::from_secs(8))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = http_client(8)?;
     let html = client
         .get(url.clone())
         .send()
         .await
-        .map_err(|e| format!("分享页打开失败：{e}"))?
+        .map_err(|e| friendly_net_error("汽水分享页", &e))?
         .error_for_status()
-        .map_err(|e| format!("分享页打开失败：{e}"))?
+        .map_err(|e| friendly_net_error("汽水分享页", &e))?
         .text()
         .await
-        .map_err(|e| format!("分享页读取失败：{e}"))?;
+        .map_err(|e| friendly_net_error("汽水分享页", &e))?;
     let marker = "_ROUTER_DATA = ";
     let start = html
         .find(marker)
@@ -572,23 +681,14 @@ async fn netease_get(
         .header("Referer", "https://music.163.com/")
         .send()
         .await
-        .map_err(|e| format!("网易云接口请求失败：{e}"))?
+        .map_err(|e| friendly_net_error("网易云", &e))?
         .error_for_status()
-        .map_err(|e| format!("网易云接口请求失败：{e}"))?
+        .map_err(|e| friendly_net_error("网易云", &e))?
         .json::<serde_json::Value>()
         .await
         .map_err(|e| format!("网易云接口数据解析失败：{e}"))
 }
 
-fn netease_client() -> Result<reqwest::Client, String> {
-    // 必须有超时：代理/网络不通时无超时请求能挂几分钟，界面一直转圈
-    reqwest::Client::builder()
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36")
-        .connect_timeout(std::time::Duration::from_secs(3))
-        .timeout(std::time::Duration::from_secs(8))
-        .build()
-        .map_err(|e| e.to_string())
-}
 
 async fn netease_playlist_songs(
     client: &reqwest::Client,
@@ -660,16 +760,12 @@ async fn netease_playlist_songs(
 async fn fetch_qishui_audio(share_url: String) -> Result<String, String> {
     let song = resolve_qishui_share(share_url).await?;
     let audio_url = song.audio_url.ok_or("分享页没有解析到音频流")?;
-    let client = reqwest::Client::builder()
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36")
-        .connect_timeout(std::time::Duration::from_secs(3))
-        .timeout(std::time::Duration::from_secs(30))
-        .build().map_err(|e| e.to_string())?;
+    let client = http_client(30)?;
     let bytes = client.get(&audio_url)
         .header("Referer", "https://qishui.douyin.com/")
-        .send().await.map_err(|e| format!("音频下载失败：{e}"))?
-        .error_for_status().map_err(|e| format!("音频下载失败：{e}"))?
-        .bytes().await.map_err(|e| format!("音频下载失败：{e}"))?;
+        .send().await.map_err(|e| friendly_net_error("汽水音频", &e))?
+        .error_for_status().map_err(|e| friendly_net_error("汽水音频", &e))?
+        .bytes().await.map_err(|e| friendly_net_error("汽水音频", &e))?;
     if bytes.len() < 10240 {
         return Err(format!("音频流异常（仅 {} 字节），可能被防盗链拦截", bytes.len()));
     }
@@ -692,7 +788,7 @@ async fn netease_sync(app: AppHandle, playlist_id: Option<i64>) -> Result<Neteas
             liked_ids: vec![],
         });
     }
-    let client = netease_client()?;
+    let client = http_client(8)?;
     let account = netease_get(&client, &cookie, "/api/nuser/account/get").await?;
     let profile = account.get("profile").cloned().unwrap_or(serde_json::Value::Null);
     let uid = profile.get("userId").and_then(|v| v.as_i64());
@@ -807,7 +903,7 @@ async fn netease_like(app: AppHandle, id: i64, like: bool) -> Result<(), String>
     let cookie = netease_cookie_header(&app)?;
     let csrf = cookie.split(';').map(|x| x.trim())
         .find_map(|x| x.strip_prefix("__csrf=")).unwrap_or("").to_string();
-    let client = netease_client()?;
+    let client = http_client(8)?;
     let resp = client
         .post(format!("https://music.163.com/api/song/like?trackId={id}&like={like}&csrf_token={csrf}"))
         .header("Cookie", &cookie)
@@ -821,7 +917,7 @@ async fn netease_like(app: AppHandle, id: i64, like: bool) -> Result<(), String>
 #[tauri::command]
 async fn netease_song(app: AppHandle, id: i64) -> Result<NeteaseSongPlay, String> {
     let cookie = netease_cookie_header(&app)?;
-    let client = netease_client()?;
+    let client = http_client(8)?;
     let play = netease_get(
         &client,
         &cookie,
@@ -1389,7 +1485,7 @@ fn json_str_value(text: &str, key: &str) -> Option<String> {
     if v.is_empty() { None } else { Some(v) }
 }
 
-async fn google_profile(app: &AppHandle) -> AccountProfile {
+async fn google_profile_once(app: &AppHandle) -> AccountProfile {
     let mut p = AccountProfile {
         provider: "google".into(),
         logged_in: false,
@@ -1410,7 +1506,7 @@ async fn google_profile(app: &AppHandle) -> AccountProfile {
         p.error = Some("还没检测到 Google 登录".into());
         return p;
     }
-    let client = match netease_client() {
+    let client = match http_client(8) {
         Ok(c) => c,
         Err(e) => {
             p.error = Some(e);
@@ -1493,13 +1589,13 @@ async fn google_profile(app: &AppHandle) -> AccountProfile {
             p
         }
         Err(e) => {
-            p.error = Some(format!("Google 账号资料请求失败：{e}"));
+            p.error = Some(friendly_net_error("Google 账号", &e));
             p
         }
     }
 }
 
-async fn microsoft_profile(app: &AppHandle) -> AccountProfile {
+async fn microsoft_profile_once(app: &AppHandle) -> AccountProfile {
     let mut p = AccountProfile {
         provider: "microsoft".into(),
         logged_in: false,
@@ -1523,7 +1619,7 @@ async fn microsoft_profile(app: &AppHandle) -> AccountProfile {
         p.error = Some("还没检测到 Microsoft 登录".into());
         return p;
     }
-    let client = match netease_client() {
+    let client = match http_client(8) {
         Ok(c) => c,
         Err(e) => {
             p.error = Some(e);
@@ -1557,10 +1653,30 @@ async fn microsoft_profile(app: &AppHandle) -> AccountProfile {
             p
         }
         Err(e) => {
-            p.error = Some(format!("Microsoft 账号资料请求失败：{e}"));
+            p.error = Some(friendly_net_error("Microsoft 账号", &e));
             p
         }
     }
+}
+
+/// 账号资料失败自动重试：代理刚启动/网络抖动时第二次常能通；
+/// 两条路线（ListAccounts 备用 + myaccount 解析）都在 once 里。
+async fn google_profile(app: &AppHandle) -> AccountProfile {
+    let mut p = google_profile_once(app).await;
+    if !p.logged_in && p.error.as_deref().map(|e| e.contains("网络或代理")).unwrap_or(false) {
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        p = google_profile_once(app).await;
+    }
+    p
+}
+
+async fn microsoft_profile(app: &AppHandle) -> AccountProfile {
+    let mut p = microsoft_profile_once(app).await;
+    if !p.logged_in && p.error.as_deref().map(|e| e.contains("网络或代理")).unwrap_or(false) {
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        p = microsoft_profile_once(app).await;
+    }
+    p
 }
 
 #[tauri::command]
