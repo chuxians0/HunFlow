@@ -662,6 +662,14 @@ export default function App() {
   }, [chromeState])
   useEffect(() => { broadcast() }, [broadcast])
 
+  // 关闭音乐组件：收歌单、停播放，底部不留空（footer 不占高）
+  useEffect(() => {
+    if (!settings.musicEnabled) {
+      setPlaylistOpen(false)
+      setMusic((m) => (m.playing ? { ...m, playing: false } : m))
+    }
+  }, [settings.musicEnabled])
+
   // 浮层图层布局：白色面板大小永不变，浮层矩形紧贴组件本身。
   // 边界变化才调用 Rust，静止零调用。
   const lastLayout = useRef('')
@@ -731,7 +739,7 @@ export default function App() {
   useEffect(() => {
     if (!inTauri) return
     logBoot('主界面挂载，等待图层就绪')
-    const need = ['search', 'corner', 'music']
+    const need = settings.musicEnabled ? ['search', 'corner', 'music'] : ['search', 'corner']
     const retry = () => {
       lastLayout.current = ''
       invoke('reload_chrome_layers').catch(() => {})
@@ -1215,7 +1223,7 @@ export default function App() {
                   if (inTauri) invoke('reload_chrome_layers').catch(() => {})
                   logBoot('用户点重试：重载图层')
                   setTimeout(() => {
-                    const missing = ['search', 'corner', 'music'].filter((k) => !readyKinds.current.has(k))
+                    const missing = (settings.musicEnabled ? ['search', 'corner', 'music'] : ['search', 'corner']).filter((k) => !readyKinds.current.has(k))
                     if (missing.length) setLayerError(`图层仍未恢复（${missing.join('、')}），请把设置→关于的启动日志发给开发者。`)
                   }, 5000)
                 }}>重试</button>
@@ -1231,7 +1239,7 @@ export default function App() {
       </div>
 
       {/* 底部状态栏：音乐子图层浮在这一行（默认不开启） */}
-      <footer className="h-[40px] shrink-0" onMouseDown={dragWindow} />
+      {settings.musicEnabled && <footer className="h-[40px] shrink-0" onMouseDown={dragWindow} />}
       {!inTauri && settings.musicEnabled && (
         <>
           {playlistOpen && (
@@ -1442,7 +1450,7 @@ function SettingsPage(props: {
             </Row>
           </Card>
           <Card title="音乐">
-            <Row title="显示音乐状态栏" desc="底部状态栏，默认不开启、不自动播放，点播放才开始；歌单左侧面板 5 首、展开 10 首；汽水歌曲用分享链接导入真实播放"><Switch on={s.musicEnabled} onChange={(v) => update({ musicEnabled: v })} /></Row>
+            <Row title="音乐组件" desc="开启：底部状态栏一行歌词+歌单入口，默认不播放、点播放才开始。关闭：状态栏和歌单入口消失，主面板向下占满不留空白"><Switch on={s.musicEnabled} onChange={(v) => update({ musicEnabled: v })} /></Row>
           </Card>
         </>}
 
