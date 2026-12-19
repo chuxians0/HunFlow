@@ -150,7 +150,13 @@ fn read_browser_bookmarks(user_data: &PathBuf, label: &str, notes: &mut Vec<Stri
 }
 
 #[tauri::command]
-fn read_bookmarks() -> Bookmarks {
+async fn read_bookmarks() -> Bookmarks {
+    tauri::async_runtime::spawn_blocking(read_bookmarks_blocking)
+        .await
+        .unwrap_or_else(|_| Bookmarks { chrome: vec![], edge: vec![], notes: vec!["书签读取被中断。".into()] })
+}
+
+fn read_bookmarks_blocking() -> Bookmarks {
     let mut notes = Vec::new();
     let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
     if local.is_empty() {
@@ -241,6 +247,8 @@ async fn resolve_qishui_share(url: String) -> Result<SharedSong, String> {
     }
     let client = reqwest::Client::builder()
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36")
+        .connect_timeout(std::time::Duration::from_secs(3))
+        .timeout(std::time::Duration::from_secs(8))
         .build()
         .map_err(|e| e.to_string())?;
     let html = client
@@ -374,8 +382,11 @@ async fn netease_get(
 }
 
 fn netease_client() -> Result<reqwest::Client, String> {
+    // 必须有超时：代理/网络不通时无超时请求能挂几分钟，界面一直转圈
     reqwest::Client::builder()
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36")
+        .connect_timeout(std::time::Duration::from_secs(3))
+        .timeout(std::time::Duration::from_secs(8))
         .build()
         .map_err(|e| e.to_string())
 }
@@ -582,9 +593,9 @@ async fn netease_song(app: AppHandle, id: i64) -> Result<NeteaseSongPlay, String
 // 和书签同思路，只读本机文件、不上传。Google 对应 Chrome，
 // Microsoft 对应 Edge，开关分别控制。
 // 历史：History 是 SQLite，浏览器运行时被锁，先复制副本再只读查询
-// urls 表最近访问。标签：Sessions/Session_* 与 Tabs_* 会话文件里
-// 导航记录以 Pickle 形式存网址（UTF-8）与标题（UTF-16LE），扫描提取
-// 并去重；提取不到如实返回说明，不塞假标签。
+// urls 表最近访问。标签：只读最新一份 Session_* 会话文件，按 SNSS
+// 命令流重放，只保留当前打开标签的当前页（关闭的、历史导航不算）。
+// 这是只读本机文件，不走 Google/Microsoft 账号云同步。
 
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -719,92 +730,211 @@ fn read_history_kind(kind: &str, notes: &mut Vec<String>) -> Vec<HistoryEntry> {
     out
 }
 
-/// 从会话文件字节里提取网址：导航记录里网址是明文 UTF-8。
-/// 标题是 UTF-16LE，取网址附近最像标题的一段；取不到用域名。
-fn extract_session_tabs(bytes: &[u8], source: &str) -> Vec<BrowserTabEntry> {
-    let text = String::from_utf8_lossy(bytes);
-    let mut seen = std::collections::HashSet::new();
-    let mut out = vec![];
-    for scheme in ["https://", "http://"] {
-        let mut from = 0;
-        while let Some(rel) = text[from..].find(scheme) {
-            let start = from + rel;
-            let rest = &text[start..];
-            let end = rest
-                .find(|c: char| {
-                    c.is_whitespace()
-                        || c.is_control()
-                        || matches!(c, '"' | '\'' | '<' | '>' | '\\' | '\u{fffd}')
-                })
-                .unwrap_or(rest.len());
-            let url = rest[..end].trim_end_matches(['.', ',', ')', ']']).to_string();
-            from = start + scheme.len();
-            if url.len() < scheme.len() + 4
-                || url.contains("google.com/search")
-                || url.contains("bing.com/search")
-                || !seen.insert(url.clone())
-            {
-                continue;
-            }
-            // 标题：网址之后 2KB 内找 UTF-16LE 可读串（Pickle 里标题紧随导航）
-            let title_from = (start + url.len()).min(bytes.len());
-            let title = find_utf16_title(&bytes[title_from..(title_from + 4096).min(bytes.len())])
-                .unwrap_or_else(|| {
-                    url.split('/')
-                        .nth(2)
-                        .unwrap_or(&url)
-                        .to_string()
-                });
-            out.push(BrowserTabEntry {
-                source: source.to_string(),
-                title,
-                url,
-            });
-        }
-    }
-    out
+/// Chromium 会话文件是 SNSS 命令流，不是可扫描的文本：
+/// 头 8 字节（"SNSS" + 版本），之后每条命令 u16 长度（含命令字节）
+/// + u8 命令号 + 负载。按命令顺序重放才能得到「当前打开的标签」；
+/// 扫字节提取网址会把每个标签的历史导航、已关闭标签全算进来
+/// （真机曾显示 100 个而 Chrome 只开了几个），标题也会错位乱码。
+/// 命令号（components/sessions/core/session_service_commands.cc）：
+/// 0=标签所属窗口 2=标签在窗口内序号 6=更新标签导航(Pickle)
+/// 7=选中导航序号 16=标签关闭 17=窗口关闭 255=初始状态标记(重置)
+/// 导航 Pickle 顺序：tab_id, index, virtual_url(UTF-8), title(UTF-16LE), …
+struct PickleReader<'a> {
+    buf: &'a [u8],
+    pos: usize,
 }
 
-fn find_utf16_title(bytes: &[u8]) -> Option<String> {
-    // 扫描 UTF-16LE 串：偶数位可读字符、奇数位多为 0（中文高字节非 0 也接受）
-    let mut best: Option<String> = None;
-    let mut i = 0;
-    while i + 8 < bytes.len() {
-        let mut units: Vec<u16> = vec![];
-        let mut j = i;
-        while j + 1 < bytes.len() {
-            let u = u16::from_le_bytes([bytes[j], bytes[j + 1]]);
-            let ok = (0x20..=0x7e).contains(&u)
-                || (0x4e00..=0x9fff).contains(&u)
-                || (0x3000..=0x30ff).contains(&u)
-                || (0xff00..=0xffef).contains(&u);
-            if !ok {
-                break;
-            }
-            units.push(u);
-            j += 2;
-            if units.len() > 80 {
-                break;
-            }
+impl<'a> PickleReader<'a> {
+    fn new(buf: &'a [u8]) -> Option<Self> {
+        // Pickle 头是 u32 负载长度
+        if buf.len() < 4 {
+            return None;
         }
-        if units.len() >= 4 {
-            if let Ok(s) = String::from_utf16(&units) {
-                let s = s.trim().to_string();
-                let has_cjk = s.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
-                let looks_url = s.contains("http") || s.contains("www.") || s.contains(".com");
-                if !looks_url
-                    && (has_cjk || s.contains(' '))
-                    && best.as_ref().map(|b| s.len() > b.len()).unwrap_or(true)
-                {
-                    best = Some(s);
+        let payload = u32::from_le_bytes(buf[0..4].try_into().ok()?) as usize;
+        if payload > buf.len() - 4 {
+            return None;
+        }
+        Some(Self { buf: &buf[4..4 + payload], pos: 0 })
+    }
+    fn align4(&mut self) {
+        self.pos = (self.pos + 3) & !3;
+    }
+    fn i32(&mut self) -> Option<i32> {
+        self.align4();
+        let v = i32::from_le_bytes(self.buf.get(self.pos..self.pos + 4)?.try_into().ok()?);
+        self.pos += 4;
+        Some(v)
+    }
+    fn string(&mut self) -> Option<String> {
+        let len = self.i32()?;
+        if len < 0 || len as usize > self.buf.len() {
+            return None;
+        }
+        let bytes = self.buf.get(self.pos..self.pos + len as usize)?;
+        let out = String::from_utf8(bytes.to_vec()).ok()?;
+        self.pos += len as usize;
+        Some(out)
+    }
+    fn string16(&mut self) -> Option<String> {
+        // WriteString16 先写字符数（不是字节数），再写 UTF-16LE 单元
+        let chars = self.i32()?;
+        if chars < 0 || chars as usize > self.buf.len() / 2 {
+            return None;
+        }
+        let mut units = Vec::with_capacity(chars as usize);
+        for i in 0..chars as usize {
+            let at = self.pos + i * 2;
+            units.push(u16::from_le_bytes(
+                self.buf.get(at..at + 2)?.try_into().ok()?,
+            ));
+        }
+        self.pos += chars as usize * 2;
+        String::from_utf16(&units).ok()
+    }
+}
+
+#[derive(Default)]
+struct SessionTabState {
+    window: i32,
+    index_in_window: i32,
+    order: usize,
+    // 导航序号 -> (网址, 标题)。同一标签只有选中那条是当前页，
+    // 其余是前进/后退历史，不能当成独立标签。
+    navs: std::collections::BTreeMap<i32, (String, String)>,
+    selected: Option<i32>,
+}
+
+fn raw_i32_pair(payload: &[u8]) -> Option<(i32, i32)> {
+    if payload.len() < 8 {
+        return None;
+    }
+    Some((
+        i32::from_le_bytes(payload[0..4].try_into().ok()?),
+        i32::from_le_bytes(payload[4..8].try_into().ok()?),
+    ))
+}
+
+fn clean_tab_title(title: &str, url: &str) -> String {
+    let t = title.trim();
+    // 标题为空、含替换符/控制字符时显示域名，绝不显示乱码
+    let bad = t.is_empty()
+        || t.chars().any(|c| c == '\u{fffd}' || (c.is_control() && c != '\t'));
+    if bad {
+        url.split('/').nth(2).unwrap_or(url).to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+fn is_web_url(url: &str) -> bool {
+    (url.starts_with("https://") || url.starts_with("http://"))
+        && url.len() > 12
+        && !url.contains("google.com/search")
+        && !url.contains("bing.com/search")
+}
+
+/// 重放一个 SNSS 会话文件，只返回当前打开标签的当前页。
+fn parse_snss_open_tabs(bytes: &[u8], source: &str) -> Vec<BrowserTabEntry> {
+    if bytes.len() < 8 || &bytes[0..4] != b"SNSS" {
+        return vec![];
+    }
+    let mut tabs: std::collections::HashMap<i32, SessionTabState> = Default::default();
+    let mut order = 0usize;
+    let mut pos = 8usize;
+    while pos + 3 <= bytes.len() {
+        let size = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+        if size == 0 || pos + 2 + size > bytes.len() {
+            break;
+        }
+        let cmd = bytes[pos + 2];
+        let payload = &bytes[pos + 3..pos + 2 + size];
+        pos += 2 + size;
+        match cmd {
+            255 => tabs.clear(),
+            0 => {
+                // SetTabWindow: window_id, tab_id
+                if let Some((window, tab)) = raw_i32_pair(payload) {
+                    let st = tabs.entry(tab).or_insert_with(|| {
+                        order += 1;
+                        SessionTabState { order, ..Default::default() }
+                    });
+                    st.window = window;
                 }
             }
-            i = j;
-        } else {
-            i += 1;
+            2 => {
+                // SetTabIndexInWindow: tab_id, index
+                if let Some((tab, index)) = raw_i32_pair(payload) {
+                    let st = tabs.entry(tab).or_insert_with(|| {
+                        order += 1;
+                        SessionTabState { order, ..Default::default() }
+                    });
+                    st.index_in_window = index;
+                }
+            }
+            6 => {
+                // UpdateTabNavigation: Pickle(tab_id, index, url, title16, …)
+                let parsed = (|| {
+                    let mut r = PickleReader::new(payload)?;
+                    let tab = r.i32()?;
+                    let index = r.i32()?;
+                    let url = r.string()?;
+                    let title = r.string16().unwrap_or_default();
+                    Some((tab, index, url, title))
+                })();
+                if let Some((tab, index, url, title)) = parsed {
+                    let st = tabs.entry(tab).or_insert_with(|| {
+                        order += 1;
+                        SessionTabState { order, ..Default::default() }
+                    });
+                    st.navs.insert(index, (url, title));
+                }
+            }
+            7 => {
+                // SetSelectedNavigationIndex: tab_id, index
+                if let Some((tab, index)) = raw_i32_pair(payload) {
+                    if let Some(st) = tabs.get_mut(&tab) {
+                        st.selected = Some(index);
+                    }
+                }
+            }
+            16 => {
+                // TabClosed: id, close_time
+                if payload.len() >= 4 {
+                    let tab = i32::from_le_bytes(payload[0..4].try_into().unwrap());
+                    tabs.remove(&tab);
+                }
+            }
+            17 => {
+                // WindowClosed: 该窗口的标签全部关闭
+                if payload.len() >= 4 {
+                    let window = i32::from_le_bytes(payload[0..4].try_into().unwrap());
+                    tabs.retain(|_, st| st.window != window);
+                }
+            }
+            _ => {}
         }
     }
-    best
+    let mut states: Vec<&SessionTabState> = tabs.values().collect();
+    states.sort_by_key(|st| (st.window, st.index_in_window, st.order));
+    let mut seen = std::collections::HashSet::new();
+    let mut out = vec![];
+    for st in states {
+        // 当前页 = 选中导航；没记录选中序号时取序号最大的一条
+        let current = st
+            .selected
+            .and_then(|i| st.navs.get(&i))
+            .or_else(|| st.navs.values().next_back());
+        let Some((url, title)) = current else { continue };
+        if !is_web_url(url) || !seen.insert(url.clone()) {
+            continue;
+        }
+        out.push(BrowserTabEntry {
+            source: source.to_string(),
+            title: clean_tab_title(title, url),
+            url: url.clone(),
+        });
+    }
+    out
 }
 
 fn read_tabs_kind(kind: &str, notes: &mut Vec<String>) -> Vec<BrowserTabEntry> {
@@ -817,20 +947,21 @@ fn read_tabs_kind(kind: &str, notes: &mut Vec<String>) -> Vec<BrowserTabEntry> {
     let mut seen = std::collections::HashSet::new();
     let mut found = false;
     for profile in profile_dirs(&user_data) {
-        // Sessions 目录（新版）与根目录 Session/Tabs 文件（旧版）都看，
-        // 按修改时间取最新几个（当前会话 + 最近关闭/恢复会话）
+        // 只读每个配置最新的一份 Session 文件（当前打开的标签）。
+        // Tabs_* 是最近关闭列表，旧 Session 是历史会话，都不能算进来，
+        // 否则数量会虚高到上百。旧版根目录只认 Current Session。
         let mut files: Vec<(std::time::SystemTime, PathBuf)> = vec![];
         for dir in [profile.join("Sessions"), profile.clone()] {
             if let Ok(entries) = std::fs::read_dir(&dir) {
                 for e in entries.flatten() {
                     let name = e.file_name().to_string_lossy().to_string();
-                    if name.starts_with("Session_")
-                        || name.starts_with("Tabs_")
-                        || name == "Current Session"
-                        || name == "Current Tabs"
-                        || name == "Last Session"
-                        || name == "Last Tabs"
-                    {
+                    let in_sessions = dir.ends_with("Sessions");
+                    let ok = if in_sessions {
+                        name.starts_with("Session_")
+                    } else {
+                        name == "Current Session"
+                    };
+                    if ok {
                         if let Ok(meta) = e.metadata() {
                             if meta.is_file() {
                                 files.push((meta.modified().unwrap_or(std::time::UNIX_EPOCH), e.path()));
@@ -841,10 +972,10 @@ fn read_tabs_kind(kind: &str, notes: &mut Vec<String>) -> Vec<BrowserTabEntry> {
             }
         }
         files.sort_by_key(|(t, _)| std::cmp::Reverse(*t));
-        for (_, path) in files.iter().take(4) {
+        if let Some((_, path)) = files.first() {
             found = true;
             if let Ok(bytes) = std::fs::read(path) {
-                for tab in extract_session_tabs(&bytes, kind) {
+                for tab in parse_snss_open_tabs(&bytes, kind) {
                     if seen.insert(tab.url.clone()) {
                         out.push(tab);
                     }
@@ -858,15 +989,32 @@ fn read_tabs_kind(kind: &str, notes: &mut Vec<String>) -> Vec<BrowserTabEntry> {
         ));
     } else if out.is_empty() {
         notes.push(format!(
-            "{label} 会话文件在，但没解析出标签网址（会话格式可能已变化）；历史记录同步不受影响。"
+            "{label} 当前没有打开的网页标签（或会话格式已变化）；历史记录同步不受影响。"
         ));
     }
-    out.truncate(100);
     out
 }
 
 #[tauri::command]
 async fn read_browser_sync(
+    chrome_history: bool,
+    edge_history: bool,
+    chrome_tabs: bool,
+    edge_tabs: bool,
+) -> BrowserSyncData {
+    // 文件/SQLite 读取是同步 IO，挪到阻塞线程池，不卡界面与其它命令
+    tauri::async_runtime::spawn_blocking(move || {
+        read_browser_sync_blocking(chrome_history, edge_history, chrome_tabs, edge_tabs)
+    })
+    .await
+    .unwrap_or_else(|_| BrowserSyncData {
+        history: vec![],
+        tabs: vec![],
+        notes: vec!["同步读取被中断，稍后点重新同步。".into()],
+    })
+}
+
+fn read_browser_sync_blocking(
     chrome_history: bool,
     edge_history: bool,
     chrome_tabs: bool,
@@ -1158,10 +1306,19 @@ async fn microsoft_profile(app: &AppHandle) -> AccountProfile {
 
 #[tauri::command]
 async fn account_profiles(app: AppHandle) -> AccountProfiles {
-    AccountProfiles {
-        google: google_profile(&app).await,
-        microsoft: microsoft_profile(&app).await,
-    }
+    // Google/Microsoft 并行查，不串行等两轮超时
+    let app2 = app.clone();
+    let g = tauri::async_runtime::spawn(async move { google_profile(&app2).await });
+    let microsoft = microsoft_profile(&app).await;
+    let google = g.await.unwrap_or_else(|_| AccountProfile {
+        provider: "google".into(),
+        logged_in: false,
+        name: String::new(),
+        email: String::new(),
+        avatar: None,
+        error: Some("Google 账号检测被中断".into()),
+    });
+    AccountProfiles { google, microsoft }
 }
 
 // ---------- 缓存清理 ----------
@@ -1236,8 +1393,16 @@ struct CacheInfo {
 
 #[tauri::command]
 async fn cache_info(app: AppHandle) -> CacheInfo {
+    // 递归扫缓存目录可能很慢，挪阻塞线程池
+    let root = webview_data_dir(&app);
+    tauri::async_runtime::spawn_blocking(move || cache_info_blocking(root))
+        .await
+        .unwrap_or(CacheInfo { cache_bytes: 0, threshold_bytes: 1024 * 1024 * 1024, over_threshold: false })
+}
+
+fn cache_info_blocking(root: PathBuf) -> CacheInfo {
     let mut dirs = vec![];
-    collect_cache_dirs(&webview_data_dir(&app), 0, &mut dirs);
+    collect_cache_dirs(&root, 0, &mut dirs);
     let cache_bytes: u64 = dirs.iter().map(|d| dir_size(d)).sum();
     let threshold_bytes: u64 = 1024 * 1024 * 1024; // 1GB
     CacheInfo {
@@ -1257,8 +1422,15 @@ struct ClearCacheResult {
 
 #[tauri::command]
 async fn clear_cache(app: AppHandle) -> ClearCacheResult {
+    let root = webview_data_dir(&app);
+    tauri::async_runtime::spawn_blocking(move || clear_cache_blocking(root))
+        .await
+        .unwrap_or(ClearCacheResult { freed_bytes: 0, remaining_bytes: 0, skipped: 0 })
+}
+
+fn clear_cache_blocking(root: PathBuf) -> ClearCacheResult {
     let mut dirs = vec![];
-    collect_cache_dirs(&webview_data_dir(&app), 0, &mut dirs);
+    collect_cache_dirs(&root, 0, &mut dirs);
     let before: u64 = dirs.iter().map(|d| dir_size(d)).sum();
     let mut skipped = 0usize;
     for dir in &dirs {
@@ -1413,4 +1585,90 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running HunFlow");
+}
+
+#[cfg(test)]
+mod snss_tests {
+    use super::*;
+
+    fn pad4(v: &mut Vec<u8>) {
+        while v.len() % 4 != 0 {
+            v.push(0);
+        }
+    }
+    fn nav_cmd(tab: i32, index: i32, url: &str, title: &str) -> (u8, Vec<u8>) {
+        let mut body = Vec::new();
+        body.extend(tab.to_le_bytes());
+        body.extend(index.to_le_bytes());
+        body.extend((url.len() as i32).to_le_bytes());
+        body.extend(url.as_bytes());
+        pad4(&mut body);
+        let units: Vec<u16> = title.encode_utf16().collect();
+        body.extend((units.len() as i32).to_le_bytes());
+        for u in &units {
+            body.extend(u.to_le_bytes());
+        }
+        pad4(&mut body);
+        // 后续字段（page_state 等）解析器不读，补一个空串模拟真实文件
+        body.extend(0i32.to_le_bytes());
+        let mut payload = (body.len() as u32).to_le_bytes().to_vec();
+        payload.extend(body);
+        (6, payload)
+    }
+    fn pair_cmd(id: u8, a: i32, b: i32) -> (u8, Vec<u8>) {
+        let mut p = a.to_le_bytes().to_vec();
+        p.extend(b.to_le_bytes());
+        (id, p)
+    }
+    fn snss(records: &[(u8, Vec<u8>)]) -> Vec<u8> {
+        let mut out = b"SNSS".to_vec();
+        out.extend(3i32.to_le_bytes());
+        for (id, payload) in records {
+            out.extend(((payload.len() + 1) as u16).to_le_bytes());
+            out.push(*id);
+            out.extend(payload);
+        }
+        out
+    }
+
+    #[test]
+    fn only_current_open_tabs_with_correct_titles() {
+        let bytes = snss(&[
+            pair_cmd(0, 1, 10),
+            pair_cmd(2, 10, 0),
+            // 标签 10 的历史导航两条，当前页是选中序号 1
+            nav_cmd(10, 0, "https://old.example.com/a", "旧页面不该出现"),
+            nav_cmd(10, 1, "https://www.douyin.com/", "抖音精选电脑版"),
+            pair_cmd(7, 10, 1),
+            pair_cmd(0, 1, 11),
+            pair_cmd(2, 11, 1),
+            nav_cmd(11, 0, "https://element-plus.org/zh-CN/", "组件 | Element Plus"),
+            pair_cmd(7, 11, 0),
+            // 标签 12 已关闭，不算
+            pair_cmd(0, 1, 12),
+            nav_cmd(12, 0, "https://closed.example.com/", "已关闭"),
+            pair_cmd(16, 12, 0),
+            // 内部页过滤
+            pair_cmd(0, 1, 13),
+            nav_cmd(13, 0, "chrome://settings/", "设置"),
+            pair_cmd(7, 13, 0),
+            // 重复网址去重，空标题显示域名
+            pair_cmd(0, 1, 14),
+            nav_cmd(14, 0, "https://www.douyin.com/", ""),
+            pair_cmd(7, 14, 0),
+            pair_cmd(0, 1, 15),
+            nav_cmd(15, 0, "https://cn.vuejs.org/guide/", ""),
+            pair_cmd(7, 15, 0),
+        ]);
+        let tabs = parse_snss_open_tabs(&bytes, "chrome");
+        assert_eq!(tabs.len(), 3, "只保留当前打开的 3 个: {:?}", tabs.iter().map(|t| &t.url).collect::<Vec<_>>());
+        assert_eq!(tabs[0].title, "抖音精选电脑版");
+        assert_eq!(tabs[1].title, "组件 | Element Plus");
+        assert_eq!(tabs[2].title, "cn.vuejs.org");
+    }
+
+    #[test]
+    fn rejects_non_snss() {
+        assert!(parse_snss_open_tabs(b"not a session file at all", "edge").is_empty());
+    }
 }
