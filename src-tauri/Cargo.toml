@@ -1,6 +1,6 @@
 [package]
 name = "hunflow"
-version = "0.1.9"
+version = "0.2.0"
 description = "混流 HunFlow- 极简标签页软件"
 authors = ["chuxians0"]
 edition = "2021"
@@ -26,3 +26,8 @@ codegen-units = 1
 lto = true
 opt-level = "s"
 strip = true
+
+# 本机汽水音乐接入：Windows 系统媒体会话（SMTC）读正在播放并控制，
+# 方法参考岛仔 Daozai（MIT）。只在 Windows 目标引入。
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = ["Media_Control", "Foundation", "Win32_System_Com"] }
