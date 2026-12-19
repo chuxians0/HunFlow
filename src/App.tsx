@@ -713,15 +713,26 @@ export default function App() {
     pageLoading,
   }), [settings, bookmarks, active?.url, tabs, notif, music, playlistOpen, account, browserSync, pageLoading])
 
-  // 广播共享状态给四个浮层图层（去重，静止不重复发）
-  const lastBroadcast = useRef('')
+  // 广播共享状态给浮层图层（v1.0.0 性能：分层瘦身 + 逐层去重）。
+  // 旧版每次状态变化把含歌单/历史的全量状态序列化发给五个图层，
+  // 音乐进度每 0.5 秒变化就全量广播，标签切换也跟着卡。
+  // 现：search/bookmark/corner 只收瘦身状态（无歌单全量），
+  // music/playlist 收全量；逐层 JSON 去重，内容没变不发。
+  const lastBroadcast = useRef<Record<string, string>>({})
   const broadcast = useCallback((force = false) => {
     if (!inTauri) return
-    const json = JSON.stringify(chromeState)
-    if (!force && json === lastBroadcast.current) return
-    lastBroadcast.current = json
-    for (const label of ['search', 'bookmark', 'corner', 'music', 'playlist']) {
-      emitTo(label, 'chrome-state', chromeState)
+    const slim: ChromeState = {
+      ...chromeState,
+      music: { ...chromeState.music, imported: [], neteasePlaylists: [], neteaseSongs: [], sodaSongs: [] },
+      browserSync: { ...chromeState.browserSync, history: chromeState.browserSync.history.slice(0, 30) },
+    }
+    for (const label of ['search', 'bookmark', 'corner', 'music', 'playlist'] as const) {
+      if (label === 'playlist' && !chromeState.playlistOpen && !force) continue
+      const payload = label === 'music' || label === 'playlist' ? chromeState : slim
+      const json = JSON.stringify(payload)
+      if (!force && lastBroadcast.current[label] === json) continue
+      lastBroadcast.current[label] = json
+      emitTo(label, 'chrome-state', payload)
     }
   }, [chromeState])
   useEffect(() => { broadcast() }, [broadcast])
