@@ -2,8 +2,9 @@ import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { MusicBar, PlaylistPanel } from './MusicWidget'
 import { Favicon, hostOf } from './Favicon'
+import { ContainerLogo, GoogleLogo, MicrosoftLogo } from './logos'
 import {
-  emitTo, emptyBrowserSync, flattenBookmarks, inTauri, loadAccountCache, loadMusic, loadSettings, toUrl,
+  emitTo, emptyBrowserSync, invoke, flattenBookmarks, inTauri, loadAccountCache, loadMusic, loadSettings, toUrl,
   containerOfEngine,
   type BmNode, type BookmarkSource, type ChromeState, type Container, type MusicAction, type Settings,
 } from './shared'
@@ -189,10 +190,11 @@ export function SearchChrome(props: { state: ChromeState; cb: ChromeCallbacks })
           <span className="flex h-[26px] shrink-0 items-center gap-[2px] rounded-[7px] p-[2px]" style={{ background: 'var(--bg)' }}>
             {([['google', 'Google'], ['bing', 'Bing']] as const).map(([k, label]) => (
               <button key={k} onClick={() => cb.updateSettings({ engine: k })}
-                className="flex h-[22px] items-center justify-center rounded-[5px] px-2.5 text-[12px] leading-none"
+                className="flex h-[22px] items-center justify-center gap-1.5 rounded-[5px] px-2.5 text-[12px] leading-none"
                 style={s.engine === k
                   ? { background: 'var(--panel-solid)', color: 'var(--text)', fontWeight: 600, boxShadow: '0 1px 3px rgba(20,26,38,.14)' }
                   : { color: 'var(--muted)' }}>
+                {k === 'google' ? <GoogleLogo size={13} /> : <MicrosoftLogo size={13} />}
                 {label}
               </button>
             ))}
@@ -334,13 +336,10 @@ export function BookmarkChrome(props: { state: ChromeState; cb: ChromeCallbacks 
             setOpenFolder(null)
             cb.updateSettings({ bookmarkSource: source === 'google' ? 'microsoft' : 'google' })
           }}
-          className="btn relative border text-[15px] font-extrabold"
-          style={{
-            background: 'var(--panel-solid)', borderColor: 'var(--border)',
-            color: source === 'google' ? '#4285f4' : '#00a4ef',
-          }}
+          className="btn relative border"
+          style={{ background: '#fff', borderColor: 'var(--border)' }}
         >
-          {source === 'google' ? 'G' : 'M'}
+          <ContainerLogo container={source} size={18} />
           <span className="absolute -right-[3px] -bottom-[3px] flex size-[14px] border border-white items-center justify-center rounded-full text-[8px] text-white"
             style={{ background: 'var(--accent)' }}>⇄</span>
         </button>
@@ -433,6 +432,10 @@ export function CornerChrome(props: { state: ChromeState; cb: ChromeCallbacks })
   const { state, cb } = props
   const s = state.settings
   const notif = state.notif
+  // 乐观状态：点击图标立即翻转，不等主界面广播回来（真机曾点击毫无反应）
+  const [pinOpt, setPinOpt] = useState<boolean | null>(null)
+  useEffect(() => { setPinOpt(null) }, [s.bookmarkPinned])
+  const pinned = pinOpt ?? s.bookmarkPinned
 
   useEffect(() => {
     cb.reportHeight('corner', notif && s.notifPos !== 'off' ? 272 : 42)
@@ -448,18 +451,18 @@ export function CornerChrome(props: { state: ChromeState; cb: ChromeCallbacks })
       }}>
       <div className="flex h-[42px] items-center justify-end gap-2 px-1">
         <button
-          title={s.bookmarkPinned ? '书签行已固定常显，点击取消固定（恢复自动隐藏）' : '固定书签行常显'}
-          aria-pressed={s.bookmarkPinned}
+          title={pinned ? '书签行已固定常显，点击取消固定（恢复自动隐藏）' : '固定书签行常显'}
+          aria-pressed={pinned}
           data-testid="bookmark-pin"
-          onClick={() => cb.togglePin(!s.bookmarkPinned)}
+          onClick={() => { setPinOpt(!pinned); cb.togglePin(!pinned) }}
           className="btn border"
-          style={s.bookmarkPinned
+          style={pinned
             ? { background: 'var(--text)', color: 'var(--panel-solid)', borderColor: 'var(--text)' }
             : { background: 'var(--panel)', borderColor: 'var(--border)' }}
         >
-          <svg width="17" height="17" viewBox="0 0 24 24" fill={s.bookmarkPinned ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill={pinned ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round">
             <path d="M12.6 2.6 21.4 11.4a2 2 0 0 1 0 2.8l-7.2 7.2a2 2 0 0 1-2.8 0L2.6 12.6A2 2 0 0 1 2 11.2V4a2 2 0 0 1 2-2h7.2a2 2 0 0 1 1.4.6Z" />
-            <circle cx="7.5" cy="7.5" r="1.6" fill={s.bookmarkPinned ? 'var(--text)' : 'currentColor'} stroke="none" />
+            <circle cx="7.5" cy="7.5" r="1.6" fill={pinned ? 'var(--text)' : 'currentColor'} stroke="none" />
           </svg>
         </button>
         {(() => {
@@ -480,9 +483,10 @@ export function CornerChrome(props: { state: ChromeState; cb: ChromeCallbacks })
             {acct?.avatar
               ? <img src={acct.avatar} alt="" className="size-[26px] rounded-full object-cover" />
               : acct ? <b style={{ color: 'var(--text)' }}>{(acct.name || '?').slice(0, 1).toUpperCase()}</b> : '?'}
-            <span className="absolute -right-[3px] -bottom-[3px] flex size-[13px] items-center justify-center rounded-full text-[8px] font-extrabold shadow"
-              style={{ background: 'var(--panel-solid)', color: acct?.provider === 'microsoft' ? '#00a4ef' : '#4285f4' }}>
-              {acct?.provider === 'microsoft' ? 'M' : 'G'}
+            <span className="absolute -right-[4px] -bottom-[4px] flex size-[16px] items-center justify-center rounded-full border shadow"
+              title={acct?.provider === 'microsoft' ? 'Microsoft 账号' : 'Google 账号'}
+              style={{ background: '#fff', borderColor: 'var(--border)' }}>
+              <ContainerLogo container={acct?.provider === 'microsoft' ? 'microsoft' : 'google'} size={11} />
             </span>
           </span>
           {s.showAccountName && (
@@ -583,7 +587,10 @@ function ChromeLayer({ kind }: { kind: string }) {
     openNew: (url, title, container) => emitTo('main', 'chrome-open-new', { url, title, container }),
     updateSettings: (patch) => emitTo('main', 'chrome-settings-patch', patch),
     // 发目标状态而非「切换」：事件万一重复到达也不会来回翻转抵消
-    togglePin: (pinned) => emitTo('main', 'chrome-toggle-pin', { pinned }),
+    // 可靠链路：经 Rust 命令广播（落日志），图层间 emit 只作兜底
+    togglePin: (pinned) => {
+      invoke('set_bookmark_pinned', { pinned }).catch(() => emitTo('main', 'chrome-toggle-pin', { pinned }))
+    },
     openSettings: (page) => emitTo('main', 'chrome-open-settings', { page }),
     showBookmarks: () => emitTo('main', 'chrome-bookmark-show', {}),
     keepBookmarks: () => emitTo('main', 'chrome-bookmark-keep', {}),
