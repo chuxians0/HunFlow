@@ -18,9 +18,25 @@ jobs:
         with:
           node-version: 20
       - uses: dtolnay/rust-toolchain@stable
-      - name: Set version
+      - name: Set version and verify consistency
         shell: bash
-        run: echo "VERSION=$(node -p "require('./package.json').version")" >> "$GITHUB_ENV"
+        run: |
+          set -euo pipefail
+          VERSION=$(node -p "require('./package.json').version")
+          TAURI_VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          CARGO_VERSION=$(grep -m1 '^version' src-tauri/Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          echo "package=$VERSION tauri=$TAURI_VERSION cargo=$CARGO_VERSION ref=$GITHUB_REF_NAME"
+          # 版本单一来源校验：三处不一致或与标签不一致直接失败，
+          # 不许再出现装了 v0.2.2 关于页显示 v0.2.0
+          [ "$VERSION" = "$TAURI_VERSION" ] && [ "$VERSION" = "$CARGO_VERSION" ] || { echo "版本不一致"; exit 1; }
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            [ "$GITHUB_REF_NAME" = "v$VERSION" ] || { echo "标签 $GITHUB_REF_NAME 与版本 $VERSION 不一致"; exit 1; }
+          fi
+          # 关于页版本由 package.json 构建注入，源码里不许写死 vX.Y.Z
+          if grep -RInE 'v0\.[0-9]+\.[0-9]+' src/App.tsx | grep -v '^.*//'; then
+            echo "src/App.tsx 存在写死版本号"; exit 1;
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
       - run: npm install
       - run: npx tauri build
       - name: Prepare release notes and checksum
@@ -34,6 +50,10 @@ jobs:
             echo "## 混流 HunFlow v${VERSION}"
             echo
             echo "JetBrains New UI 岛屿风格的极简标签页软件：实色面板、细边框，主面板访问资料，左侧标签，书签单行切换，音乐默认不开启。"
+            echo
+            echo "### v0.2.3 账号头像与版本号修复"
+            echo "- Google 已登录右上角仍未登录：前端检测超时 12 秒比后端串行检测还短、cookie 只读任意一个池视图。现超时放宽、合并全部视图 cookie、启动后自动补检、失败不覆盖已登录缓存，检测每步落启动日志。"
+            echo "- 关于页版本写死旧版：改由 package.json 构建注入，发布流程校验 package/tauri/Cargo/标签四处一致，不一致构建失败。"
             echo
             echo "### v0.2.2 网页占满主面板修复"
             echo "- 程序内网页悬浮小页面根因：bounds 失败被缓存，池视图停在创建默认矩形。现失败不缓存、前端重试、导航后按主面板矩形贴合再显示，网页占满主面板。"
