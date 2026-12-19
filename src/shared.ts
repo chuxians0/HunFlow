@@ -100,6 +100,9 @@ export async function emitTo(target: string, event: string, payload: unknown) {
   await emitTo(target, event, payload).catch(() => {})
 }
 
+declare const __APP_VERSION__: string
+export const APP_VERSION: string = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : 'dev'
+
 // 账号资料：程序内登录后自动获取（Rust 侧带登录 cookie 请求账号页解析）。
 // 拿不到就 loggedIn=false 如实显示未登录，不用假头像假名字。
 export type AccountProfile = {
