@@ -30,6 +30,52 @@ struct AppState {
 
 const CHILD_LABELS: [&str; 6] = ["content", "search", "bookmark", "corner", "music", "playlist"];
 
+// ---------- 启动自检日志 ----------
+// v0.1.8 真机顶部/底部图层等约 4 分钟才出现：图层初始隐藏、靠主界面
+// 挂载后 invoke 定位显示，启动期任何主线程/命令队列阻塞都会把显示
+// 排到后面且无任何反馈。v0.1.9 图层 setup 即按默认布局显示，后台
+// 任务全部延后；每段耗时落日志，设置→关于可查看/复制定位。
+fn startup_log_path(app: &AppHandle) -> PathBuf {
+    app.path().app_data_dir().map(|d| d.join("hunflow-startup.log"))
+        .unwrap_or_else(|_| PathBuf::from("hunflow-startup.log"))
+}
+fn log_line(app: &AppHandle, msg: &str) {
+    use std::io::Write;
+    let path = startup_log_path(app);
+    if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
+    // 日志超 256KB 截断重写，避免无限增长
+    if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 256 * 1024 {
+        let _ = std::fs::write(&path, "");
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        let _ = writeln!(f, "[{ts}] {msg}");
+    }
+    eprintln!("[hunflow] {msg}");
+}
+#[tauri::command]
+fn log_event(app: AppHandle, msg: String) { log_line(&app, &msg); }
+#[tauri::command]
+fn read_startup_log(app: AppHandle) -> String {
+    let text = std::fs::read_to_string(startup_log_path(&app)).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(200)..].join("\n")
+}
+/// 图层看门狗重试：重载图层页面（JS 卡死/未就绪时恢复）
+#[tauri::command]
+fn reload_chrome_layers(app: AppHandle) -> Result<(), String> {
+    log_line(&app, "看门狗：重载浮层图层页面");
+    for kind in ["search", "bookmark", "corner", "music", "playlist"] {
+        if let Some(wv) = app.get_webview(kind) {
+            let _ = wv.eval("location.reload()");
+        } else {
+            log_line(&app, &format!("看门狗：图层 {kind} 不存在"));
+        }
+    }
+    Ok(())
+}
+
 /// 统一设置子 WebView（网页层 / 搜索 / 书签 / 右上角 / 音乐）的边界与可见性。
 /// 前端布局变化时调用；边界没变直接返回，静止零调用、零重绘。
 #[tauri::command]
@@ -44,7 +90,9 @@ fn webview_set_bounds(
     visible: bool,
     force: bool,
 ) -> Result<(), String> {
-    if !CHILD_LABELS.contains(&label.as_str()) {
+    // 池标签 content-<id> 也是合法图层（v0.1.8 漏了，白名单拒绝导致
+    // 池标签 bounds 永远失败）
+    if !CHILD_LABELS.contains(&label.as_str()) && !label.starts_with("content-") {
         return Err(format!("未知图层：{label}"));
     }
     let key = (
@@ -493,7 +541,7 @@ fn netease_cookie_header(app: &AppHandle) -> Result<String, String> {
     let url: tauri::Url = "https://music.163.com/".parse().unwrap();
     let mut seen = std::collections::HashSet::new();
     let mut parts = vec![];
-    for wv in content_webviews(app) {
+    for wv in content_webviews(app).into_iter().take(1) {
         if let Ok(cookies) = wv.cookies_for_url(url.clone()) {
             for c in cookies {
                 if seen.insert(c.name().to_string()) {
@@ -1211,7 +1259,7 @@ struct AccountProfiles {
 fn cookie_header_for(app: &AppHandle, urls: &[&str]) -> String {
     let mut seen = std::collections::HashSet::new();
     let mut parts = vec![];
-    for wv in content_webviews(app) {
+    for wv in content_webviews(app).into_iter().take(1) {
         for u in urls {
             let Ok(url) = u.parse::<tauri::Url>() else { continue };
             if let Ok(cookies) = wv.cookies_for_url(url) {
@@ -1630,7 +1678,10 @@ pub fn run() {
             account_profiles,
             read_browser_sync,
             cache_info,
-            clear_cache
+            clear_cache,
+            log_event,
+            read_startup_log,
+            reload_chrome_layers
         ])
         .setup(|app| {
             let handle = app.handle().clone();
@@ -1663,7 +1714,18 @@ pub fn run() {
             // 它们是主窗口的子图层，不是独立窗口：随主窗口移动/最小化/
             // 缩放天然跟随，不抢窗口焦点，不需要位置同步。
             // 初始隐藏，主界面挂载后按布局逐个定位显示。
-            for kind in ["search", "bookmark", "corner", "music", "playlist"] {
+            // 图层按默认窗口 1440x900 布局直接显示，不等主界面 invoke：
+            // 主界面挂载后会按真实尺寸纠正。初始隐藏等定位是 v0.1.8
+            // 图层迟迟不出现的一环，启动任务再忙顶部/底部也先有。
+            log_line(&handle, "setup 开始：预创建网页层与浮层图层");
+            let layer_rects: [(&str, f64, f64, f64, f64, bool); 5] = [
+                ("search", 276.0, 0.0, 888.0, 42.0, true),
+                ("bookmark", 246.0, 14.0, 1180.0, 42.0, false),
+                ("corner", 1132.0, 0.0, 300.0, 42.0, true),
+                ("music", 0.0, 860.0, 1440.0, 40.0, true),
+                ("playlist", 0.0, 400.0, 428.0, 460.0, false),
+            ];
+            for (kind, x, y, w, h, visible) in layer_rects {
                 let builder = WebviewBuilder::new(
                     kind,
                     WebviewUrl::App(format!("chrome.html#{kind}").into()),
@@ -1671,15 +1733,17 @@ pub fn run() {
                 .transparent(true);
                 match main.add_child(
                     builder,
-                    LogicalPosition::new(0.0, 0.0),
-                    LogicalSize::new(10.0, 10.0),
+                    LogicalPosition::new(x, y),
+                    LogicalSize::new(w, h),
                 ) {
                     Ok(wv) => {
-                        let _ = wv.hide();
+                        if !visible { let _ = wv.hide(); }
+                        log_line(&handle, &format!("图层 {kind} 已创建 visible={visible}"));
                     }
-                    Err(e) => eprintln!("预创建浮层图层 {kind} 失败：{e}"),
+                    Err(e) => log_line(&handle, &format!("预创建浮层图层 {kind} 失败：{e}")),
                 }
             }
+            log_line(&handle, "setup 完成：图层已按默认布局显示");
             Ok(())
         })
         .on_window_event(|window, event| {
