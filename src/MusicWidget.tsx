@@ -218,12 +218,19 @@ export function MusicBar(props: MusicProps) {
 // ---------- 歌单面板（独立固定尺寸图层，只显隐不缩放、无动画） ----------
 export function PlaylistPanel(props: MusicProps) {
   const { settings, music, act, closePlaylist, openUnique } = props
-  const [showAll, setShowAll] = useState(false)
+  const [query, setQuery] = useState('')
+  const [scrollTop, setScrollTop] = useState(0)
   const [importText, setImportText] = useState('')
   const [importing, setImporting] = useState(false)
   const [importMsg, setImportMsg] = useState<string | null>(null)
   const songs = allSongs(music)
-  const visible = showAll ? songs.slice(0, Math.max(10, music.imported.length)) : songs.slice(0, 5)
+  // 面板大小不变：列表区固定 5 行高，内部滚动看全部；搜索按歌名/歌手过滤
+  const filtered = query.trim()
+    ? songs.filter((x) => `${x.title} ${x.artist}`.toLowerCase().includes(query.trim().toLowerCase()))
+    : songs
+  const ROW_H = 38
+  const startIdx = Math.max(0, Math.floor(scrollTop / ROW_H) - 2)
+  const visible = filtered.slice(startIdx, startIdx + 12)
 
   // 注意：不要用 window blur 自动关闭。歌单是独立子图层，显隐/焦点
   // 切换会触发 blur，v0.1.6 真机点歌单瞬间就被 blur 关掉、表现为
@@ -393,22 +400,33 @@ export function PlaylistPanel(props: MusicProps) {
         </div>
         )}
 
-        <div className="scroll-thin min-h-0 flex-1 overflow-y-auto">
-          {songs.length === 0 && (
+        <div className="mx-1.5 mb-1.5 flex shrink-0 items-center gap-2">
+          <input
+            value={query}
+            onChange={(e) => { setQuery(e.target.value); setScrollTop(0) }}
+            placeholder={`搜索歌曲（共 ${songs.length} 首）`}
+            className="h-8 min-w-0 flex-1 rounded-lg border px-2.5 text-[12.5px] outline-none"
+            style={{ borderColor: 'var(--border)', background: 'var(--panel-solid)', color: 'var(--text)' }}
+          />
+          {query && <span className="mono shrink-0 text-[11.5px]" style={{ color: 'var(--muted)' }}>{filtered.length} 首</span>}
+        </div>
+        <div className="scroll-thin shrink-0 overflow-y-auto" style={{ height: ROW_H * 5 }}
+          onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}>
+          {filtered.length === 0 && (
             <div className="px-3 py-4 text-[13px]" style={{ color: 'var(--muted)' }}>
-              {music.source === 'netease' ? '还没有同步到歌曲，登录网易云后点重新同步。' : '歌单是空的，粘贴汽水分享链接导入第一首。'}
+              {query ? '没有搜到，换个关键词试试。' : music.source === 'netease' ? '还没有同步到歌曲，登录网易云后点重新同步。' : '歌单是空的，粘贴汽水分享链接导入第一首。'}
             </div>
           )}
-          {visible.map(row)}
+          <div style={{ height: filtered.length * ROW_H, position: 'relative' }}>
+            <div style={{ position: 'absolute', top: startIdx * ROW_H, left: 0, right: 0 }}>
+              {visible.map((s, i) => row(s, startIdx + i))}
+            </div>
+          </div>
         </div>
-
-        <button
-          onClick={() => setShowAll((v) => !v)}
-          className="mt-1 flex h-8 w-full shrink-0 items-center justify-center gap-1.5 border-t text-[12.5px]"
-          style={{ borderColor: 'var(--border)', color: 'var(--text-2)' }}
-        >
-          {showAll ? '收回 5 首 ⌃' : `展开看 ${Math.min(10, songs.length)} 首 ⌄`}
-        </button>
+        <div className="mt-1 flex h-8 w-full shrink-0 items-center justify-center border-t text-[12px]"
+          style={{ borderColor: 'var(--border)', color: 'var(--muted)' }}>
+          共 {songs.length} 首 · 列表内滑动查看全部
+        </div>
         <div className="mb-1 flex shrink-0 gap-2">
           <span className="flex h-8 flex-1 items-center px-1 text-[11px]" style={{ color: 'var(--muted)' }}>
             {music.source === 'netease'
