@@ -82,6 +82,25 @@ export default function App() {
   })
   const [playlistOpen, setPlaylistOpen] = useState(
     () => new URLSearchParams(location.search).has('music-playlist'))
+  const [pageLoading, setPageLoading] = useState(false)
+  const [histOpen, setHistOpen] = useState(() => localStorage.getItem('hunflow-hist-open') !== '0')
+  const [histFilter, setHistFilter] = useState('')
+  // WebView 池：打开过的标签保留各自页面，切换只切显隐不重导航。
+  // LRU 上限 6，超出回收最久未用的（切回去重新加载）。
+  const poolRef = useRef(new Map<string, number>())
+  const [pooledIds, setPooledIds] = useState<string[]>([])
+  const touchPool = useCallback((id: string) => {
+    const pool = poolRef.current
+    pool.set(id, Date.now())
+    if (pool.size > 6) {
+      const lru = [...pool.entries()].sort((a, b) => a[1] - b[1])[0]
+      if (lru && lru[0] !== id) {
+        pool.delete(lru[0])
+        if (inTauri) invoke('close_tab_webview', { tabId: lru[0] }).catch(() => {})
+      }
+    }
+    setPooledIds([...pool.keys()])
+  }, [])
   const [account, setAccount] = useState<AccountState>(loadAccountCache)
   const accountRef = useRef(account)
   accountRef.current = account
@@ -135,7 +154,7 @@ export default function App() {
       setCacheBanner(false)
       setNavError(`已清理缓存，释放 ${fmtBytes(r.freedBytes)}${r.skipped ? `，${r.skipped} 个占用文件跳过` : ''}。登录状态、书签、歌单、设置未动。`)
       setTimeout(() => setNavError(null), 6000)
-      if (reloadPage) invoke('content_history', { action: 'reload' }).catch(() => {})
+      if (reloadPage) { setPageLoading(true); invoke('content_history', { tabId: activeIdRef.current, action: 'reload' }).catch(() => {}) }
     } catch (e) {
       setNavError(`清理缓存失败：${e}`)
       setTimeout(() => setNavError(null), 6000)
@@ -263,14 +282,18 @@ export default function App() {
   }, [])
 
   const navigate = useCallback((tabId: string, url: string, title?: string) => {
+    // 高亮先行：先切标签再后台导航，不等页面加载
     setTabs((ts) => ts.map((t) => (t.id === tabId ? { ...t, url, title: title || hostOf(url) } : t)))
     setActiveId(tabId)
     setSettingsOpen(false)
-    if (inTauri) invoke('content_navigate', { url }).then(() => setNavError(null)).catch((e) => {
+    setPageLoading(true)
+    touchPool(tabId)
+    if (inTauri) invoke('content_navigate', { tabId, url }).then(() => setNavError(null)).catch((e) => {
+      setPageLoading(false)
       setNavError(`程序内打开失败：${e}。已停留在程序内，不会跳转外部浏览器。`)
       setTimeout(() => setNavError(null), 6000)
     })
-  }, [])
+  }, [touchPool])
 
   const tabsRef = useRef(tabs)
   tabsRef.current = tabs
@@ -289,12 +312,17 @@ export default function App() {
       lastOpenRef.current = { url: key, at: now }
       setActiveId(existing.id)
       setSettingsOpen(false)
-      if (inTauri) invoke('content_navigate', { url: existing.url }).catch(() => {})
+      if (poolRef.current.has(existing.id)) {
+        touchPool(existing.id)
+        setPageLoading(false)
+      } else if (existing.url) {
+        navigate(existing.id, existing.url, existing.title)
+      }
       return true
     }
     lastOpenRef.current = { url: key, at: now }
     return false
-  }, [])
+  }, [navigate, touchPool])
 
   const openInNewTab = useCallback((url: string, title?: string) => {
     if (openExisting(url)) return
@@ -331,18 +359,26 @@ export default function App() {
       setActiveId(existing.id)
       setSettingsOpen(false)
       if (existing.url !== url) navigate(existing.id, url, title)
-      else if (inTauri) invoke('content_navigate', { url }).catch(() => {})
+      else if (poolRef.current.has(existing.id)) { touchPool(existing.id); setPageLoading(false) }
+      else navigate(existing.id, url, title)
       return
     }
     if (!active?.url) navigate(active.id, url, title)
     else openInNewTab(url, title)
-  }, [active, navigate, openInNewTab])
+  }, [active, navigate, openInNewTab, touchPool])
 
   const switchTab = useCallback((t: Tab) => {
+    // 切换即时响应：高亮先行；池里有页面只切显隐，不重新加载
     setActiveId(t.id)
     setSettingsOpen(false)
-    if (t.url && inTauri) invoke('content_navigate', { url: t.url }).catch((e) => setNavError(`程序内打开失败：${e}`))
-  }, [])
+    if (!t.url) { setPageLoading(false); return }
+    if (poolRef.current.has(t.id)) {
+      touchPool(t.id)
+      setPageLoading(false)
+    } else {
+      navigate(t.id, t.url, t.title)
+    }
+  }, [navigate, touchPool])
 
   // 音乐动作：主界面持有状态，状态栏/歌单图层发动作过来。
   // 导入歌曲播放前确保音频流新鲜（签名会过期，按分享链接重解析）。
@@ -490,13 +526,13 @@ export default function App() {
       return
     }
     setTabs(next)
+    if (poolRef.current.delete(id)) {
+      setPooledIds([...poolRef.current.keys()])
+      if (inTauri) invoke('close_tab_webview', { tabId: id }).catch(() => {})
+    }
     if (id === activeIdRef.current) {
       const neighbor = next[Math.min(idx, next.length - 1)]
-      setActiveId(neighbor.id)
-      setSettingsOpen(false)
-      if (neighbor.url && inTauri) {
-        invoke('content_navigate', { url: neighbor.url }).catch((e) => setNavError(`程序内打开失败：${e}`))
-      }
+      switchTab(neighbor)
     }
   }
 
@@ -523,8 +559,10 @@ export default function App() {
     music,
     playlistOpen,
     account,
-    browserSync,
-  }), [settings, bookmarks, active?.url, tabs, notif, music, playlistOpen, account, browserSync])
+    // 广播瘦身：历史只发最近 80 条给浮层，减小每次切换的序列化开销
+    browserSync: { ...browserSync, history: browserSync.history.slice(0, 80) },
+    pageLoading,
+  }), [settings, bookmarks, active?.url, tabs, notif, music, playlistOpen, account, browserSync, pageLoading])
 
   // 广播共享状态给四个浮层图层（去重，静止不重复发）
   const lastBroadcast = useRef('')
@@ -552,11 +590,15 @@ export default function App() {
     const searchW = Math.min(888, Math.max(420, rootSize.w - cornerW - 180))
     const rects: Record<string, { x: number; y: number; width: number; height: number; visible: boolean }> = {
       content: {
-        // 网页子 WebView 是矩形无法圆角裁切：四边内缩 1px 露出主面板
-        // 边框，顶部 18px 弧度由边框+书签行弧度呈现，底部直角。
+        // 共用回退视图：活动标签在池里时隐藏
         x: stage.x + 1, y: stage.y + 1, width: stage.w - 2, height: stage.h - 1,
-        visible: !settingsOpen && !!active?.url,
+        visible: !settingsOpen && !!active?.url && !pooledIds.includes(active.id),
       },
+      // 池里每个标签一个 WebView，只显示活动的，切换只切显隐
+      ...Object.fromEntries(pooledIds.map((id) => [`content-${id.replace(/[^a-zA-Z0-9]/g, '')}`, {
+        x: stage.x + 1, y: stage.y + 1, width: stage.w - 2, height: stage.h - 1,
+        visible: !settingsOpen && active?.id === id,
+      }])),
       search: {
         x: Math.round((rootSize.w - searchW) / 2), y: 0,
         width: searchW, height: heights.search, visible: true,
@@ -585,8 +627,11 @@ export default function App() {
     }
     const json = JSON.stringify(rects)
     if (json === lastLayout.current) return
+    const prev = lastLayout.current ? JSON.parse(lastLayout.current) : {}
     lastLayout.current = json
     for (const [label, r] of Object.entries(rects)) {
+      // 只同步变化的图层，切换标签不重复调用全部 bounds
+      if (JSON.stringify(prev[label]) === JSON.stringify(r)) continue
       invoke('webview_set_bounds', { label, ...r, force: false }).catch((e) => {
         if (label === 'playlist' && r.visible) {
           setNavError(`歌单打开失败：${e}`)
@@ -594,7 +639,7 @@ export default function App() {
         }
       })
     }
-  }, [stage, heights, rootSize, settingsOpen, active?.url, bookmarkVisible, settings.musicEnabled, playlistOpen, settings.winBtnPos, settings.winBtnStyle])
+  }, [stage, heights, rootSize, settingsOpen, active?.url, active?.id, pooledIds, bookmarkVisible, settings.musicEnabled, playlistOpen, settings.winBtnPos, settings.winBtnStyle])
 
   // 舞台尺寸跟踪
   useEffect(() => {
@@ -635,8 +680,9 @@ export default function App() {
     const reg = (u: () => void) => { if (cancelled) u(); else uns.push(u) }
     ;(async () => {
       const { listen } = await import('@tauri-apps/api/event')
-      reg(await listen<{ url: string }>('content-url', (e) => {
-        setTabs((ts) => ts.map((t) => (t.id === activeId ? { ...t, url: e.payload.url } : t)))
+      reg(await listen<{ url: string; label?: string }>('content-url', (e) => {
+        const tid = e.payload.label?.startsWith('content-') ? e.payload.label.slice(8) : activeIdRef.current
+        setTabs((ts) => ts.map((t) => (t.id === tid ? { ...t, url: e.payload.url } : t)))
         if (/music\.163\.com/.test(e.payload.url)) {
           // 登录后回到网易云页，自动同步真实歌单
           setTimeout(() => syncNetease(), 1500)
@@ -646,8 +692,10 @@ export default function App() {
           setTimeout(() => fetchAccount(), 1500)
         }
       }))
-      reg(await listen<{ title: string }>('content-title', (e) => {
-        setTabs((ts) => ts.map((t) => (t.id === activeId && t.url ? { ...t, title: e.payload.title } : t)))
+      reg(await listen<{ title: string; label?: string }>('content-title', (e) => {
+        const tid = e.payload.label?.startsWith('content-') ? e.payload.label.slice(8) : activeIdRef.current
+        if (tid === activeIdRef.current) setPageLoading(false)
+        setTabs((ts) => ts.map((t) => (t.id === tid && t.url ? { ...t, title: e.payload.title } : t)))
       }))
       reg(await listen<{ url: string; title?: string }>('open-url', (e) => {
         // 登录类弹窗只开一个，其余链接新开标签
@@ -679,7 +727,7 @@ export default function App() {
         if (settings.bookmarkMode === 'auto' && !settings.bookmarkPinned && active?.url) hideBookmarksNow()
       }))
       reg(await listen<{ action: string }>('chrome-history', (e) => {
-        invoke('content_history', { action: e.payload.action }).catch(() => {})
+        invoke('content_history', { tabId: activeIdRef.current, action: e.payload.action }).catch(() => {})
       }))
       reg(await listen('chrome-clear-cache-reload', () => { clearCache(true) }))
       reg(await listen<{ action: 'min' | 'max' | 'close' }>('chrome-win', (e) => winAction(e.payload.action)))
@@ -744,7 +792,10 @@ export default function App() {
     hideBookmarks: () => {
       if (settings.bookmarkMode === 'auto' && !settings.bookmarkPinned && active?.url) hideBookmarksNow()
     },
-    history: (action) => { if (inTauri) invoke('content_history', { action }).catch(() => {}) },
+    history: (action) => {
+      setPageLoading(action !== 'stop')
+      if (inTauri) invoke('content_history', { tabId: activeIdRef.current, action }).catch(() => setPageLoading(false))
+    },
     clearCacheReload: () => { clearCache(true) },
     winAction,
     closeNotif: () => setNotif(null),
@@ -879,55 +930,84 @@ export default function App() {
             {tabs.some((t) => t.pinned) && tabs.some((t) => !t.pinned) && <div className="h-2" />}
             {tabs.filter((t) => !t.pinned).map(tabRow)}
           </div>
-          {sidebarExpanded && (settings.syncTabs || settings.msSyncTabs) && (
-            <div className="mt-2 shrink-0 border-t pt-2" style={{ borderColor: 'var(--border)' }}>
-              <div className="flex items-center justify-between px-2 pb-1">
+          {sidebarExpanded && (settings.syncHistory || settings.msSyncHistory) && (() => {
+            const seen = new Set<string>()
+            const q = histFilter.trim().toLowerCase()
+            const hist = browserSync.history.filter((h) => {
+              if (h.source === 'chrome' && !settings.syncHistory) return false
+              if (h.source === 'edge' && !settings.msSyncHistory) return false
+              const k = normUrl(h.url)
+              if (seen.has(k)) return false
+              seen.add(k)
+              return !q || h.title.toLowerCase().includes(q) || h.url.toLowerCase().includes(q)
+            }).slice(0, 60)
+            const fmtTime = (ms: number) => {
+              if (!ms) return ''
+              const d = new Date(ms)
+              const today = new Date()
+              const hm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+              return d.toDateString() === today.toDateString()
+                ? hm
+                : `${d.getMonth() + 1}月${d.getDate()}日 ${hm}`
+            }
+            return (
+            <div className="mt-2 shrink-0 border-t pt-1" style={{ borderColor: 'var(--border)' }}>
+              <button
+                title={histOpen ? '折叠历史记录' : '展开历史记录'}
+                className="flex h-8 w-full items-center gap-1.5 rounded-lg px-2 text-left"
+                onClick={() => {
+                  setHistOpen((v) => {
+                    localStorage.setItem('hunflow-hist-open', v ? '0' : '1')
+                    return !v
+                  })
+                }}
+                onMouseEnter={(e) => { e.currentTarget.style.background = 'var(--hover)' }}
+                onMouseLeave={(e) => { e.currentTarget.style.background = 'transparent' }}>
+                <span className="text-[11px]" style={{ color: 'var(--muted)' }}>{histOpen ? '⌄' : '›'}</span>
                 <span className="text-[12px] font-semibold" style={{ color: 'var(--text-2)' }}>
-                  浏览器标签{browserSync.loading ? ' · 读取中…' : ` · ${browserSync.tabs.length}`}
+                  历史记录{browserSync.loading ? ' · 读取中…' : ` · ${hist.length}`}
                 </span>
-                {browserSync.tabs.length > 0 && (
-                  <button title="全部导入为 HunFlow 标签" className="text-[11.5px] font-semibold"
-                    style={{ color: 'var(--accent)' }}
-                    onClick={() => {
-                      const seen = new Set(tabsRef.current.map((x) => normUrl(x.url || '')))
-                      browserSync.tabs.forEach((t) => {
-                        const k = normUrl(t.url)
-                        if (seen.has(k)) return
-                        seen.add(k)
-                        openInNewTab(t.url, t.title)
-                      })
-                    }}>
-                    全部导入
-                  </button>
-                )}
-              </div>
-              <p className="px-2 pb-1 text-[11px] leading-relaxed" style={{ color: 'var(--muted)' }}>
-                Chrome/Edge 正在打开的标签，点开在混流打开
-              </p>
-              <div className="scroll-thin max-h-[180px] overflow-y-auto">
-                {browserSync.tabs.length === 0 && (
-                  <p className="px-2 py-1 text-[11.5px] leading-relaxed" style={{ color: 'var(--muted)' }}>
-                    {browserSync.error || browserSync.notes[0] || '还没读到浏览器标签，打开 Chrome / Edge 留有标签后点设置里重新同步。'}
-                  </p>
-                )}
-                {browserSync.tabs.map((t, i) => (
-                  <div key={i} title={`${t.title}
-${t.url}`} onClick={() => openSmart(t.url, t.title)}
-                    className="flex min-h-[34px] cursor-pointer items-center gap-2 rounded-lg px-2 py-1 text-[12.5px]"
-                    style={{ color: 'var(--text-2)' }}
-                    onMouseEnter={(e) => { e.currentTarget.style.background = 'var(--hover)' }}
-                    onMouseLeave={(e) => { e.currentTarget.style.background = 'transparent' }}>
-                    <Favicon url={t.url} size={15} />
-                    <span className="min-w-0 flex-1 truncate">{t.title}</span>
-                    <span className="shrink-0 rounded px-1 text-[10px] font-bold"
-                      style={{ background: 'var(--hover)', color: t.source === 'chrome' ? '#4285f4' : '#00a4ef' }}>
-                      {t.source === 'chrome' ? 'G' : 'M'}
-                    </span>
+              </button>
+              {histOpen && (
+                <>
+                  <input
+                    value={histFilter}
+                    onChange={(e) => setHistFilter(e.target.value)}
+                    placeholder="过滤历史记录"
+                    className="mx-2 mb-1 h-7 w-[calc(100%-16px)] rounded-md border px-2 text-[12px] outline-none"
+                    style={{ borderColor: 'var(--border)', background: 'var(--panel-solid)', color: 'var(--text)' }}
+                  />
+                  <div className="scroll-thin max-h-[200px] overflow-y-auto">
+                    {hist.length === 0 && (
+                      <p className="px-2 py-1 text-[11.5px] leading-relaxed" style={{ color: 'var(--muted)' }}>
+                        {browserSync.error || '还没读到历史记录，打开 Chrome / Edge 浏览后点设置里重新同步。'}
+                      </p>
+                    )}
+                    {hist.map((h, i) => (
+                      <div key={i} title={`${h.title}\n${h.url}`} onClick={() => openSmart(h.url, h.title)}
+                        className="flex min-h-[34px] cursor-pointer items-center gap-2 rounded-lg px-2 py-1 text-[12.5px]"
+                        style={{ color: 'var(--text-2)' }}
+                        onMouseEnter={(e) => { e.currentTarget.style.background = 'var(--hover)' }}
+                        onMouseLeave={(e) => { e.currentTarget.style.background = 'transparent' }}>
+                        <Favicon url={h.url} size={15} />
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate">{h.title}</span>
+                          <small className="mono block truncate text-[10.5px]" style={{ color: 'var(--muted)' }}>
+                            {hostOf(h.url)}{h.lastVisitMs ? ` · ${fmtTime(h.lastVisitMs)}` : ''}
+                          </small>
+                        </span>
+                        <span className="shrink-0 rounded px-1 text-[10px] font-bold"
+                          style={{ background: 'var(--hover)', color: h.source === 'chrome' ? '#4285f4' : '#00a4ef' }}>
+                          {h.source === 'chrome' ? 'G' : 'M'}
+                        </span>
+                      </div>
+                    ))}
                   </div>
-                ))}
-              </div>
+                </>
+              )}
             </div>
-          )}
+            )
+          })()}
           {sidebarExpanded ? (
             <>
               <button onClick={newTab}
