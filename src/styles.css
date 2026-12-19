@@ -127,3 +127,16 @@ button { cursor: pointer; }
 .eq.playing i:nth-child(2) { animation-delay: .25s; }
 .eq.playing i:nth-child(3) { animation-delay: .5s; }
 @keyframes eq-bounce { from { height: 5px; } to { height: 14px; } }
+
+/* 歌词一行：换行淡入上移，句内连续扫光（渐变遮罩裁剪文字） */
+@keyframes lyric-line-in {
+  from { opacity: 0; transform: translateY(7px); filter: blur(2px); }
+  to { opacity: 1; transform: translateY(0); filter: blur(0); }
+}
+.lyric-line-in { animation: lyric-line-in .45s cubic-bezier(.22,1,.36,1) both; }
+.lyric-sweep {
+  display: inline-block; max-width: 100%;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom;
+  -webkit-background-clip: text; background-clip: text;
+  color: transparent; -webkit-text-fill-color: transparent;
+}
