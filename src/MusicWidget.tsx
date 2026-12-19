@@ -76,6 +76,66 @@ export function MusicBar(props: MusicProps) {
 
   useEffect(() => { setTime(0) }, [song?.id])
 
+  // 本机汽水正在播放：状态栏同步歌名/一行歌词，控制走系统媒体会话
+  const soda = music.source === 'qishui' ? music.sodaNow : null
+  const [sodaTick, setSodaTick] = useState(0)
+  useEffect(() => {
+    if (!soda?.playing) return
+    const t = setInterval(() => setSodaTick((x) => x + 0.5), 500)
+    return () => clearInterval(t)
+  }, [soda?.playing, soda?.title])
+  useEffect(() => { setSodaTick(0) }, [soda?.title, soda?.position])
+  if (settings.musicEnabled && soda) {
+    const pos = Math.min(soda.duration || Infinity, soda.position + (soda.playing ? sodaTick : 0))
+    const posMs = pos * 1000
+    const sline = soda.lyrics.find((l) => posMs >= l.startMs && posMs < l.endMs)
+      || [...soda.lyrics].reverse().find((l) => posMs >= l.startMs)
+    const schars = sline ? [...sline.text] : []
+    const slit = sline
+      ? Math.floor(schars.length * Math.min(1, Math.max(0, (posMs - sline.startMs) / Math.max(1, sline.endMs - sline.startMs))))
+      : 0
+    return (
+      <div data-theme={settings.theme} className="relative h-full w-full">
+        <div className="absolute right-0 bottom-0 left-0 flex h-[40px] items-center gap-4 px-3.5"
+          style={{ background: 'var(--bg)', color: 'var(--text-2)' }}>
+          {soda.duration > 0 && (
+            <div className="absolute top-0 left-0 h-[2.5px] transition-[width] duration-500 ease-linear"
+              style={{ width: `${Math.min(1, pos / soda.duration) * 100}%`, background: 'var(--accent)' }} />
+          )}
+          <div className="flex shrink-0 items-center gap-2.5">
+            {soda.cover
+              ? <img src={soda.cover} alt="" className="size-6 shrink-0 rounded-md object-cover" />
+              : <div className="flex size-6 shrink-0 items-center justify-center rounded-md text-[11px] text-white"
+                  style={{ background: 'conic-gradient(from 210deg, hsl(160 85% 40%), #111 55%, hsl(160 85% 40%))' }}>♪</div>}
+            <span className="whitespace-nowrap text-[12.5px]">
+              <b style={{ color: 'var(--text)' }}>{soda.title}</b>
+              <small className="ml-1.5" style={{ color: 'var(--muted)' }}>{soda.artist} · 汽水本机</small>
+            </span>
+          </div>
+          <div className="min-w-0 flex-1 truncate text-center text-[13.5px] font-semibold tracking-wide">
+            {schars.length ? schars.map((c, i) => (
+              <span key={i} style={{ color: i < slit ? 'var(--text)' : 'var(--muted)' }}>{c}</span>
+            )) : <span style={{ color: 'var(--muted)' }}>暂无歌词（缓存里没有这首的词）</span>}
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button title="上一首" onClick={() => act({ type: 'sodaControl', action: 'prev' })} className="btn">⏮</button>
+            <button title={soda.playing ? '暂停' : '播放'}
+              onClick={() => act({ type: 'sodaControl', action: 'toggle' })} className="btn primary">
+              {soda.playing ? '⏸' : '▶'}
+            </button>
+            <button title="下一首" onClick={() => act({ type: 'sodaControl', action: 'next' })} className="btn">⏭</button>
+            <button title={playlistOpen ? '收起歌单' : '歌单'} onClick={togglePlaylist}
+              className={`btn ${playlistOpen ? 'on' : ''}`}
+              style={{ width: 'auto', padding: '0 10px', gap: 6, fontSize: 12.5 }}>☰ 歌单</button>
+            <span className="mono text-[11.5px]" style={{ color: 'var(--muted)' }}>
+              {fmt(pos)} / {fmt(soda.duration || 0)}
+            </span>
+          </div>
+        </div>
+      </div>
+    )
+  }
+
   if (!settings.musicEnabled || !song) return null
   const started = music.started
   const duration = song.demo ? 222 : (song.duration || 0)
@@ -286,7 +346,7 @@ export function PlaylistPanel(props: MusicProps) {
           style={s.demo
             ? { background: 'var(--hover)', color: 'var(--muted)' }
             : { background: 'var(--selected)', color: 'var(--text-2)' }}>
-          {s.demo ? '示例' : s.neteaseId ? '网易云' : '汽水导入'}
+          {s.demo ? '示例' : s.neteaseId ? '网易云' : s.sodaCache ? '本机缓存' : '汽水导入'}
         </span>
         {isCurrent && <span className={`eq ${music.playing ? 'playing' : ''}`}><i /><i /><i /></span>}
         <button
@@ -295,7 +355,7 @@ export function PlaylistPanel(props: MusicProps) {
           className="btn"
           style={{ color: music.liked.includes(s.id) ? '#e5484d' : 'var(--border-strong)' }}
         >{music.liked.includes(s.id) ? '♥' : '♡'}</button>
-        {!s.demo && !s.neteaseId && (
+        {!s.demo && !s.neteaseId && !s.sodaCache && (
           <button
             title="从歌单删除"
             onClick={(e) => { e.stopPropagation(); act({ type: 'remove', id: s.id }) }}
@@ -312,7 +372,7 @@ export function PlaylistPanel(props: MusicProps) {
         <div className="flex items-center gap-2.5 px-3 pt-2 pb-1.5">
           <b className="text-[14px]">歌单</b>
           <span className="flex gap-[2px] rounded-md p-[2px]" style={{ background: 'var(--hover)' }}>
-            {([['qishui', '汽水导入'], ['netease', '网易云']] as const).map(([src, label]) => (
+            {([['qishui', '汽水'], ['netease', '网易云']] as const).map(([src, label]) => (
               <button key={src} onClick={() => act({ type: 'source', source: src })}
                 className="flex h-7 items-center justify-center rounded-[6px] px-2.5 text-[11.5px]"
                 style={music.source === src
@@ -376,6 +436,33 @@ export function PlaylistPanel(props: MusicProps) {
           </div>
         ) : (
         <div className="mx-1.5 mb-1.5 rounded-lg p-2.5" style={{ background: 'var(--panel)' }}>
+          <div className="mb-2 flex items-center gap-2">
+            <span className="min-w-0 flex-1 truncate text-[12px]" style={{ color: 'var(--text-2)' }}>
+              {music.sodaNow
+                ? `汽水正在${music.sodaNow.playing ? '播放' : '暂停'}：${music.sodaNow.title} · ${music.sodaNow.artist}`
+                : music.sodaSyncing ? '正在读取本机汽水缓存…' : (music.sodaNote || '本机汽水音乐桌面端未检测到播放')}
+            </span>
+            <button onClick={() => act({ type: 'sodaSync' })}
+              className="flex h-8 shrink-0 items-center justify-center rounded-lg px-3 text-[12px] font-semibold"
+              style={{ background: 'var(--hover)', color: 'var(--text-2)' }}>
+              {music.sodaSyncing ? '读取中…' : '刷新缓存'}
+            </button>
+            <button onClick={() => act({ type: 'sodaLaunch' })}
+              className="flex h-8 shrink-0 items-center justify-center rounded-lg px-3 text-[12px] font-semibold"
+              style={{ background: 'var(--text)', color: 'var(--panel-solid)' }}>
+              打开汽水音乐
+            </button>
+          </div>
+          {music.sodaNow && (
+            <div className="mb-2 flex items-center justify-center gap-1.5">
+              <button title="上一首" onClick={() => act({ type: 'sodaControl', action: 'prev' })} className="btn">⏮</button>
+              <button title={music.sodaNow.playing ? '暂停' : '播放'}
+                onClick={() => act({ type: 'sodaControl', action: 'toggle' })} className="btn primary">
+                {music.sodaNow.playing ? '⏸' : '▶'}
+              </button>
+              <button title="下一首" onClick={() => act({ type: 'sodaControl', action: 'next' })} className="btn">⏭</button>
+            </div>
+          )}
           <div className="flex gap-2">
             <input
               value={importText}
@@ -395,7 +482,7 @@ export function PlaylistPanel(props: MusicProps) {
             >{importing ? '解析中…' : '导入'}</button>
           </div>
           <p className="mt-1.5 text-[11px] leading-relaxed" style={{ color: 'var(--muted)' }}>
-            {importMsg || '汽水没有网页听歌入口（合作平台是音乐人后台，不是听歌）。在汽水 App 分享歌曲，把链接粘贴到这里导入，歌名、封面、歌词一起进来，程序内直接播。'}
+            {importMsg || '汽水没有公开歌单接口：本机缓存是汽水电脑版播过的歌（不是账号歌单），正在播放和歌词自动同步；也可以粘贴分享链接导入单曲，程序内直接播。'}
           </p>
         </div>
         )}
@@ -431,7 +518,7 @@ export function PlaylistPanel(props: MusicProps) {
           <span className="flex h-8 flex-1 items-center px-1 text-[11px]" style={{ color: 'var(--muted)' }}>
             {music.source === 'netease'
               ? '网易云歌单来自你已登录的账号'
-              : `我导入的 ${music.imported.length} 首 · 示例分开标注`}
+              : `导入 ${music.imported.length} 首 · 本机缓存 ${music.sodaSongs.length} 首 · 示例分开标注`}
           </span>
           {!music.demoRemoved && (
             <button
