@@ -43,6 +43,8 @@ export type Settings = {
   restoreTabs: boolean
   glassIntensity: number // 0 - 1，液态玻璃不透明度
   musicEnabled: boolean
+  autostart: boolean // 开机自启动（镜像 Windows 注册表 Run 项，注册表为准）
+  autostartMinimized: boolean // 自启动时最小化（静默启动）
 }
 
 export const defaultSettings: Settings = {
@@ -76,6 +78,8 @@ export const defaultSettings: Settings = {
   restoreTabs: true,
   glassIntensity: 0.7,
   musicEnabled: true,
+  autostart: false,
+  autostartMinimized: false,
 }
 
 const KEY = 'hunflow-settings'

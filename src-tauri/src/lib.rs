@@ -2365,6 +2365,126 @@ async fn fetch_favicon(app: AppHandle, url: String) -> Result<String, String> {
     Err(format!("{host} 图标全部来源失败"))
 }
 
+
+// ---------- 开机自启动（v1.0.1） ----------
+// 写当前用户注册表 Run 项（HKCU\...\Run\HunFlow），不需要管理员权限，
+// 指向当前 exe 路径；静默启动带 --minimized 参数，setup 里据此最小化。
+// 开关状态以注册表为准（前端打开设置时读 autostart_status 同步），
+// 不拿本地设置冒充。卸载时 NSIS 钩子删除该注册表项，不残留。
+const AUTOSTART_VALUE: &str = "HunFlow";
+const AUTOSTART_RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AutostartStatus {
+    enabled: bool,
+    minimized: bool,
+    command: Option<String>,
+    exe_path: String,
+}
+
+fn autostart_command(minimized: bool) -> Result<String, String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("找不到当前程序路径：{e}"))?;
+    let exe = exe.to_string_lossy().to_string();
+    Ok(if minimized {
+        format!("\"{exe}\" --minimized")
+    } else {
+        format!("\"{exe}\"")
+    })
+}
+
+#[cfg(windows)]
+fn reg_run_query() -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = std::process::Command::new("reg")
+        .args(["query", AUTOSTART_RUN_KEY, "/v", AUTOSTART_VALUE])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() { return None; }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with(AUTOSTART_VALUE) {
+            let mut parts = line.split_whitespace();
+            let _ = parts.next(); // 值名
+            let _ = parts.next(); // REG_SZ
+            let value = parts.collect::<Vec<_>>().join(" ");
+            if !value.is_empty() { return Some(value); }
+        }
+    }
+    None
+}
+
+fn autostart_status_inner() -> AutostartStatus {
+    let exe_path = std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    #[cfg(windows)]
+    let command = reg_run_query();
+    #[cfg(not(windows))]
+    let command: Option<String> = None;
+    let minimized = command.as_deref()
+        .map(|c| c.contains("--minimized"))
+        .unwrap_or(false);
+    AutostartStatus { enabled: command.is_some(), minimized, command, exe_path }
+}
+
+#[tauri::command]
+fn autostart_status() -> AutostartStatus {
+    autostart_status_inner()
+}
+
+#[tauri::command]
+fn set_autostart(app: AppHandle, enabled: bool, minimized: bool) -> Result<AutostartStatus, String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let status = if enabled {
+            let cmd = autostart_command(minimized)?;
+            let out = std::process::Command::new("reg")
+                .args(["add", AUTOSTART_RUN_KEY, "/v", AUTOSTART_VALUE,
+                       "/t", "REG_SZ", "/d", &cmd, "/f"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("写入注册表失败：{e}"))?;
+            if !out.status.success() {
+                return Err(format!("写入注册表失败：{}",
+                    String::from_utf8_lossy(&out.stderr).trim()));
+            }
+            log_line(&app, &format!("开机自启动已开启：{cmd}"));
+            out.status
+        } else {
+            let out = std::process::Command::new("reg")
+                .args(["delete", AUTOSTART_RUN_KEY, "/v", AUTOSTART_VALUE, "/f"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("删除注册表自启动项失败：{e}"))?;
+            // 值本来就不存在时 reg 返回非零，视为已关闭，不报错
+            log_line(&app, "开机自启动已关闭：注册表 Run 项已删除");
+            out.status
+        };
+        let _ = status;
+        // 回读注册表确认，开关状态与注册表一致才算成功
+        let st = autostart_status_inner();
+        if st.enabled != enabled {
+            return Err("注册表写入后回读不一致，请重试".to_string());
+        }
+        if enabled && st.minimized != minimized {
+            return Err("注册表最小化参数回读不一致，请重试".to_string());
+        }
+        Ok(st)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, enabled, minimized);
+        Err("开机自启动只支持 Windows".to_string())
+    }
+}
+
 pub fn run() {
     tauri::Builder::default()
         .manage(AppState::default())
@@ -2388,6 +2508,8 @@ pub fn run() {
             reload_chrome_layers,
             set_bookmark_pinned,
             fetch_favicon,
+            autostart_status,
+            set_autostart,
             soda::soda_cache_songs,
             soda::soda_now_playing,
             soda::soda_control,
@@ -2398,6 +2520,13 @@ pub fn run() {
             let Some(main) = handle.get_window("main") else {
                 return Ok(());
             };
+            // 开机自启动静默模式：注册表命令带 --minimized 时启动即最小化，
+            // 不弹窗打扰；正常双击打开不带参数，照常显示。
+            if std::env::args().any(|a| a == "--minimized") {
+                let _ = main.show();
+                let _ = main.minimize();
+                log_line(&handle, "开机自启动静默模式：--minimized，窗口已最小化");
+            }
 
             // 1) 程序内网页子 WebView（主线程预创建、about:blank、隐藏）。
             // 所有入口（书签、搜索、设置链接、音乐登录、页面内

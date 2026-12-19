@@ -1445,6 +1445,37 @@ function SettingsPage(props: {
 }) {
   const { settings: s, update, page, setPage } = props
   const [confirmClear, setConfirmClear] = useState(false)
+  const [autostartMsg, setAutostartMsg] = useState('')
+  const [autostartBusy, setAutostartBusy] = useState(false)
+  // 开机自启动以 Windows 注册表 Run 项为准：打开设置先读注册表同步开关，
+  // 不拿本地设置冒充（用户在任务管理器禁用/手动改过注册表也能对上）
+  useEffect(() => {
+    if (!inTauri || page !== '通用') return
+    let cancelled = false
+    invoke<{ enabled: boolean; minimized: boolean; command: string | null }>('autostart_status')
+      .then((st) => {
+        if (cancelled) return
+        update({ autostart: st.enabled, autostartMinimized: st.minimized })
+        setAutostartMsg(st.enabled && st.command ? `已写入注册表：${st.command}` : '')
+      })
+      .catch((e) => { if (!cancelled) setAutostartMsg(`读取开机自启动状态失败：${e}`) })
+    return () => { cancelled = true }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [page])
+  const setAutostart = async (enabled: boolean, minimized: boolean) => {
+    if (!inTauri) { update({ autostart: enabled, autostartMinimized: minimized }); return }
+    setAutostartBusy(true)
+    try {
+      const st = await invoke<{ enabled: boolean; minimized: boolean; command: string | null }>(
+        'set_autostart', { enabled, minimized })
+      update({ autostart: st.enabled, autostartMinimized: st.minimized })
+      setAutostartMsg(st.enabled
+        ? `已开启，登录 Windows 后自动启动${st.minimized ? '（最小化）' : ''}。注册表：${st.command || ''}`
+        : '已关闭，注册表自启动项已删除。')
+    } catch (e) {
+      setAutostartMsg(`设置开机自启动失败：${e}`)
+    } finally { setAutostartBusy(false) }
+  }
   const [startupLog, setStartupLog] = useState('')
   const [logMsg, setLogMsg] = useState('')
   const pages = ['通用', '账号与同步', '展示', '外观', '通知', '隐私', '快捷键', '关于']
@@ -1478,6 +1509,13 @@ function SettingsPage(props: {
           </Card>
           <Card title="启动">
             <Row title="恢复上次的标签页" desc="重新打开程序时，把上次的标签页带回来"><Switch on={s.restoreTabs} onChange={(v) => update({ restoreTabs: v })} /></Row>
+            <Row title="开机自启动" desc="登录 Windows 后自动打开混流。写入当前用户注册表 Run 项（HKCU），不需要管理员权限；开关状态以注册表为准。卸载时安装包会删除该注册表项，不残留。">
+              <Switch on={s.autostart} onChange={(v) => { if (!autostartBusy) void setAutostart(v, s.autostartMinimized) }} />
+            </Row>
+            <Row title="自启动时最小化" desc="静默启动：开机后混流最小化到任务栏，不弹窗打扰；点任务栏图标恢复。关闭自启动时此项只是预设。">
+              <Switch on={s.autostartMinimized} onChange={(v) => { if (!autostartBusy) void setAutostart(s.autostart, v) }} />
+            </Row>
+            {autostartMsg && <p className="mono py-1 text-[12.5px] break-all" style={{ color: 'var(--muted)' }}>{autostartMsg}</p>}
           </Card>
         </>}
 
