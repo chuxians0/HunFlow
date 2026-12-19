@@ -48,3 +48,8 @@ input { user-select: text; -webkit-user-select: text; }
 .tab-row:hover .tab-actions, .tab-row.active .tab-actions { opacity: 1; }
 .win-btn-mac .glyph { opacity: 0; }
 .win-btn-mac:hover .glyph { opacity: 1; }
+
+/* 点击反馈：所有按钮可点、有手型、按下有可见反馈 */
+button { cursor: pointer; }
+button:active { opacity: .72; }
+.tab-row { cursor: pointer; }
