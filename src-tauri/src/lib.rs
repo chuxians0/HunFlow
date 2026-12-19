@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use tauri::{
     webview::{NewWindowResponse, WebviewBuilder},
-    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalPosition, Position, Size,
-    WebviewUrl, WindowEvent,
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Position, Size, WebviewUrl,
+    WindowEvent,
 };
 
 #[derive(Default)]
@@ -19,7 +19,6 @@ struct ContentBounds {
 #[derive(Default)]
 struct AppState {
     bounds: Mutex<ContentBounds>,
-    last_main_pos: Mutex<Option<PhysicalPosition<i32>>>,
 }
 
 // ---------- 书签：真实读取本机 Chrome / Edge 的 Bookmarks 文件 ----------
@@ -141,41 +140,23 @@ fn content_set_bounds(
 }
 
 #[tauri::command]
-fn content_navigate(app: AppHandle, state: tauri::State<AppState>, url: String) -> Result<(), String> {
+async fn content_navigate(app: AppHandle, url: String) -> Result<(), String> {
+    // 只允许 http/https 在程序内打开；其他协议（microsoft-edge:、chrome: 等）
+    // 一律拒绝，绝不交给系统默认浏览器。
     let parsed: tauri::Url = url.parse().map_err(|e| format!("网址不对：{e}"))?;
-    if let Some(wv) = app.get_webview("content") {
-        wv.navigate(parsed).map_err(|e| e.to_string())?;
-        let _ = wv.show();
-        return Ok(());
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!("不支持的网址协议：{}", parsed.scheme()));
     }
-    let main = app.get_window("main").ok_or("主窗口不存在")?;
-    let (x, y, w, h) = {
-        let b = state.bounds.lock().unwrap();
-        (b.x, b.y, b.width.max(320.0), b.height.max(240.0))
-    };
-    let data_dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| e.to_string())?
-        .join("webview-data");
-    let app_nav = app.clone();
-    let app_new = app.clone();
-    let builder = WebviewBuilder::new("content", WebviewUrl::External(parsed))
-        .data_directory(data_dir)
-        .on_navigation(move |url| {
-            let _ = app_nav.emit_to("main", "content-url", serde_json::json!({ "url": url.to_string() }));
-            true
-        })
-        .on_new_window(move |url, _features| {
-            let _ = app_new.emit_to(
-                "main",
-                "open-url",
-                serde_json::json!({ "url": url.to_string(), "title": url.host_str().unwrap_or("") }),
-            );
-            NewWindowResponse::Deny
-        });
-    main.add_child(builder, LogicalPosition::new(x, y), LogicalSize::new(w, h))
-        .map_err(|e| e.to_string())?;
+    // 子 WebView 在 setup 阶段已预创建（见 run()）。v0.1.0 是在同步命令里
+    // 现场 add_child 创建——这是 Tauri 在 Windows 上的已知死锁问题
+    // （WebviewBuilder 在同步命令/事件处理里创建会死锁、导航不触发），
+    // 结果程序内页面打不开、新窗口请求落到系统默认浏览器（Edge）。
+    // 现在命令只对已存在的子 WebView 做 navigate，稳定可靠。
+    let wv = app
+        .get_webview("content")
+        .ok_or("程序内网页视图尚未就绪，请稍后再试")?;
+    wv.navigate(parsed).map_err(|e| e.to_string())?;
+    let _ = wv.show();
     Ok(())
 }
 
@@ -191,70 +172,6 @@ fn content_history(app: AppHandle, action: String) {
     }
 }
 
-// ---------- 音乐悬浮窗：定位、靠边吸附、跟随主窗口 ----------
-
-#[derive(Serialize)]
-struct RelPos {
-    dx: f64,
-    dy: f64,
-}
-
-fn music_rel(app: &AppHandle) -> Option<RelPos> {
-    let main = app.get_webview_window("main")?;
-    let music = app.get_webview_window("music")?;
-    let scale = main.scale_factor().ok()?;
-    let mp = main.outer_position().ok()?;
-    let up = music.outer_position().ok()?;
-    Some(RelPos {
-        dx: (up.x - mp.x) as f64 / scale,
-        dy: (up.y - mp.y) as f64 / scale,
-    })
-}
-
-#[tauri::command]
-fn place_music(app: AppHandle, dx: f64, dy: f64) {
-    if let (Some(main), Some(music)) = (app.get_webview_window("main"), app.get_webview_window("music")) {
-        if let (Ok(mp), Ok(scale)) = (main.outer_position(), main.scale_factor()) {
-            let _ = music.set_position(Position::Logical(LogicalPosition::new(
-                mp.x as f64 / scale + dx,
-                mp.y as f64 / scale + dy,
-            )));
-        }
-    }
-}
-
-#[tauri::command]
-fn snap_music(app: AppHandle) -> Option<RelPos> {
-    let main = app.get_webview_window("main")?;
-    let music = app.get_webview_window("music")?;
-    let scale = main.scale_factor().ok()?;
-    let mp = main.outer_position().ok()?;
-    let ms = main.outer_size().ok()?;
-    let up = music.outer_position().ok()?;
-    let us = music.outer_size().ok()?;
-    let margin = 16.0 * scale;
-    let snap = 32.0 * scale;
-    let mut x = up.x as f64;
-    let mut y = up.y as f64;
-    if (x - mp.x as f64).abs() < snap {
-        x = mp.x as f64 + margin;
-    }
-    if ((mp.x + ms.width as i32) as f64 - (x + us.width as f64)).abs() < snap {
-        x = (mp.x + ms.width as i32) as f64 - us.width as f64 - margin;
-    }
-    if (y - mp.y as f64).abs() < snap {
-        y = mp.y as f64 + margin;
-    }
-    if ((mp.y + ms.height as i32) as f64 - (y + us.height as f64)).abs() < snap {
-        y = (mp.y + ms.height as i32) as f64 - us.height as f64 - margin;
-    }
-    // 不许拖出主窗口范围
-    x = x.clamp(mp.x as f64, (mp.x + ms.width as i32) as f64 - us.width as f64);
-    y = y.clamp(mp.y as f64, (mp.y + ms.height as i32) as f64 - us.height as f64);
-    let _ = music.set_position(Position::Physical(PhysicalPosition::new(x as i32, y as i32)));
-    music_rel(&app)
-}
-
 pub fn run() {
     tauri::Builder::default()
         .manage(AppState::default())
@@ -262,58 +179,76 @@ pub fn run() {
             read_bookmarks,
             content_set_bounds,
             content_navigate,
-            content_history,
-            place_music,
-            snap_music
+            content_history
         ])
         .setup(|app| {
-            // 音乐窗默认停在主窗口左下角（标签栏右侧）
+            // 预创建程序内子 WebView（主线程、about:blank、隐藏）。
+            // 之后所有入口（书签、搜索栏、设置链接、音乐登录、页面内
+            // target=_blank / window.open）都只 navigate 它或转程序内新标签，
+            // 绝不跳 Chrome / Edge。
             let handle = app.handle().clone();
-            if let (Some(main), Some(music)) = (
-                handle.get_webview_window("main"),
-                handle.get_webview_window("music"),
-            ) {
-                if let (Ok(mp), Ok(ms), Ok(scale)) =
-                    (main.outer_position(), main.outer_size(), main.scale_factor())
-                {
-                    let x = mp.x as f64 / scale + 264.0;
-                    let y = (mp.y + ms.height as i32) as f64 / scale - 116.0;
-                    let _ = music.set_position(Position::Logical(LogicalPosition::new(x, y)));
+            if let Some(main) = handle.get_window("main") {
+                let data_dir = handle
+                    .path()
+                    .app_data_dir()
+                    .map(|d| d.join("webview-data"))
+                    .unwrap_or_else(|_| PathBuf::from("webview-data"));
+                let app_nav = handle.clone();
+                let app_new = handle.clone();
+                let builder = WebviewBuilder::new(
+                    "content",
+                    WebviewUrl::External("about:blank".parse().unwrap()),
+                )
+                .data_directory(data_dir)
+                .on_navigation(move |url| {
+                    // 只放行 http/https 与内部页；外部协议一律拦下，
+                    // 不让系统协议处理把链接送去 Edge / Chrome。
+                    match url.scheme() {
+                        "http" | "https" => {
+                            let _ = app_nav.emit_to(
+                                "main",
+                                "content-url",
+                                serde_json::json!({ "url": url.to_string() }),
+                            );
+                            true
+                        }
+                        "about" | "data" | "blob" => true,
+                        _ => false,
+                    }
+                })
+                .on_new_window(move |url, _features| {
+                    // target=_blank / window.open：拒绝系统新窗口，
+                    // 转成程序内新标签打开。
+                    if matches!(url.scheme(), "http" | "https") {
+                        let _ = app_new.emit_to(
+                            "main",
+                            "open-url",
+                            serde_json::json!({
+                                "url": url.to_string(),
+                                "title": url.host_str().unwrap_or("")
+                            }),
+                        );
+                    }
+                    NewWindowResponse::Deny
+                });
+                match main.add_child(
+                    builder,
+                    LogicalPosition::new(248.0, 62.0),
+                    LogicalSize::new(800.0, 600.0),
+                ) {
+                    Ok(wv) => {
+                        let _ = wv.hide();
+                    }
+                    Err(e) => eprintln!("预创建程序内网页视图失败：{e}"),
                 }
             }
             Ok(())
         })
         .on_window_event(|window, event| {
-            let app = window.app_handle();
-            match event {
-                WindowEvent::Moved(pos) if window.label() == "main" => {
-                    let state = app.state::<AppState>();
-                    let mut last = state.last_main_pos.lock().unwrap();
-                    if let Some(prev) = *last {
-                        if let Some(music) = app.get_webview_window("music") {
-                            if let Ok(up) = music.outer_position() {
-                                let _ = music.set_position(Position::Physical(PhysicalPosition::new(
-                                    up.x + (pos.x - prev.x),
-                                    up.y + (pos.y - prev.y),
-                                )));
-                            }
-                        }
-                    }
-                    *last = Some(*pos);
+            if let WindowEvent::CloseRequested { .. } = event {
+                if window.label() == "main" {
+                    window.app_handle().exit(0);
                 }
-                WindowEvent::Resized(_) if window.label() == "main" => {
-                    if let Some(music) = app.get_webview_window("music") {
-                        if window.is_minimized().unwrap_or(false) {
-                            let _ = music.hide();
-                        } else {
-                            let _ = music.show();
-                        }
-                    }
-                }
-                WindowEvent::CloseRequested { .. } if window.label() == "main" => {
-                    app.exit(0);
-                }
-                _ => {}
             }
         })
         .run(tauri::generate_context!())
