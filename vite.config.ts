@@ -8,5 +8,5 @@ export default defineConfig({
   resolve: { alias: { '@': fileURLToPath(new URL('./src', import.meta.url)) } },
   clearScreen: false,
   server: { port: 1420, strictPort: true },
-  build: { chunkSizeWarningLimit: 2000, rollupOptions: { input: { main: 'index.html', overlay: 'overlay.html' } } },
+  build: { chunkSizeWarningLimit: 2000, rollupOptions: { input: { main: 'index.html', chrome: 'chrome.html' } } },
 })
