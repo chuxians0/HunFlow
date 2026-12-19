@@ -93,20 +93,42 @@ fn reload_chrome_layers(app: AppHandle, kinds: Option<Vec<String>>) -> Result<()
 fn bring_chrome_layers_to_front(app: &AppHandle) {
     #[cfg(windows)]
     {
-        use windows::Win32::Foundation::HWND;
+        use windows::core::BOOL;
+        use windows::Win32::Foundation::{HWND, LPARAM, RECT};
         use windows::Win32::UI::WindowsAndMessaging::{
-            SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            EnumChildWindows, GetWindowRect, SetWindowPos, HWND_TOP,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
         };
-        for kind in ["search", "corner", "music", "playlist", "bookmark"] {
-            if let Some(wv) = app.get_webview(kind) {
-                if let Ok(hwnd) = wv.hwnd() {
-                    unsafe {
-                        let _ = SetWindowPos(
-                            HWND(hwnd.0 as *mut core::ffi::c_void),
-                            Some(HWND_TOP), 0, 0, 0, 0,
-                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                    }
-                }
+        let Some(main) = app.get_window("main") else { return };
+        let Ok(main_hwnd) = main.hwnd() else { return };
+        let main_hwnd = HWND(main_hwnd.0 as *mut core::ffi::c_void);
+        // Tauri Webview 不暴露子 HWND：枚举主窗口直接子窗口，
+        // 浮层图层高度 <=460（书签/搜索/右上角/音乐 40-42、
+        // 歌单 460），网页层与主界面接近全高。按高度从大到小
+        // 依次提到最前，最终书签行等矮图层在最上层。
+        let mut children: Vec<HWND> = Vec::new();
+        unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let vec = &mut *(lparam.0 as *mut Vec<HWND>);
+            vec.push(hwnd);
+            BOOL(1)
+        }
+        unsafe {
+            let _ = EnumChildWindows(
+                Some(main_hwnd), Some(collect),
+                LPARAM(&mut children as *mut Vec<HWND> as isize));
+            let mut layers: Vec<(i32, HWND)> = children.into_iter()
+                .filter_map(|hwnd| {
+                    let mut rect = RECT::default();
+                    if GetWindowRect(hwnd, &mut rect).is_err() { return None; }
+                    let h = rect.bottom - rect.top;
+                    if h > 0 && h <= 470 { Some((h, hwnd)) } else { None }
+                })
+                .collect();
+            layers.sort_by_key(|(h, _)| std::cmp::Reverse(*h));
+            for (_, hwnd) in layers {
+                let _ = SetWindowPos(
+                    hwnd, HWND_TOP, 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
         }
     }
