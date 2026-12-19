@@ -70,6 +70,14 @@ export default function App() {
   const [settingsPage, setSettingsPage] = useState(() => new URLSearchParams(location.search).get('settings') || '通用')
   const [notif, setNotif] = useState<null | { title: string; body: string }>(null)
   const [navError, setNavError] = useState<string | null>(null)
+  // 图层看门狗：3 秒未就绪自动重试，8 秒仍失败主界面报错给重试按钮
+  const readyKinds = useRef(new Set<string>())
+  const [layerError, setLayerError] = useState<string | null>(
+    () => new URLSearchParams(location.search).has('seed-layer-fail') ? '顶部/底部图层加载失败（种子演示）。' : null)
+  const bootAt = useRef(Date.now())
+  const logBoot = useCallback((msg: string) => {
+    if (inTauri) invoke('log_event', { msg: `+${Date.now() - bootAt.current}ms ${msg}` }).catch(() => {})
+  }, [])
   const [stage, setStage] = useState({ x: 246, y: 14, w: 800, h: 600 })
   const [heights, setHeights] = useState<Record<string, number>>({ search: 42, bookmark: 42, corner: 42 })
   const [rootSize, setRootSize] = useState({ w: 1440, h: 900 })
@@ -117,7 +125,7 @@ export default function App() {
     }
   }, [])
   // 启动先出界面，账号检测延后后台跑，不阻塞首屏
-  useEffect(() => { const t = setTimeout(fetchAccount, 600); return () => clearTimeout(t) }, [fetchAccount])
+  useEffect(() => { const t = setTimeout(fetchAccount, 6000); return () => clearTimeout(t) }, [fetchAccount])
   const [browserSync, setBrowserSync] = useState<BrowserSyncState>(emptyBrowserSync)
   const [cacheBytes, setCacheBytes] = useState<number | null>(null)
   const [cacheBanner, setCacheBanner] = useState(false)
@@ -139,7 +147,7 @@ export default function App() {
     } catch { /* ignore */ }
   }, [])
   // 缓存扫描最慢，延后 4 秒后台跑
-  useEffect(() => { const t = setTimeout(refreshCacheInfo, 4000); return () => clearTimeout(t) }, [refreshCacheInfo])
+  useEffect(() => { const t = setTimeout(refreshCacheInfo, 15000); return () => clearTimeout(t) }, [refreshCacheInfo])
   const clearCache = useCallback(async (reloadPage = false) => {
     if (!inTauri) {
       setCacheBytes(0)
@@ -193,7 +201,8 @@ export default function App() {
       setBrowserSync((b) => ({ ...b, loading: false, error: `同步读取失败：${e}` }))
     }
   }, [syncKey])
-  useEffect(() => { fetchBrowserSync() }, [fetchBrowserSync])
+  // 浏览器同步延后 3 秒：图层先就绪，后台扫描不抢启动
+  useEffect(() => { const t = setTimeout(fetchBrowserSync, 3000); return () => clearTimeout(t) }, [fetchBrowserSync])
   const musicRef = useRef(music)
   musicRef.current = music
   // 书签自动隐藏：悬停顶部滑出，离开顶部区域限时收回。
@@ -277,7 +286,7 @@ export default function App() {
       })
       return
     }
-    invoke<Bookmarks>('read_bookmarks').then(setBookmarks).catch((e) =>
+    new Promise((r) => setTimeout(r, 1200)).then(() => invoke<Bookmarks>('read_bookmarks')).then(setBookmarks).catch((e) =>
       setBookmarks({ chrome: [], edge: [], notes: [`读取书签失败：${e}`] }))
   }, [])
 
@@ -437,7 +446,7 @@ export default function App() {
   }, [])
   // 启动自动检测登录并同步；之后在程序内打开网易云页也触发
   // 音乐默认不开启，网易云同步延后后台跑，面板打开先显示上次歌单
-  useEffect(() => { const t = setTimeout(() => syncNetease(), 1200); return () => clearTimeout(t) }, [syncNetease])
+  useEffect(() => { const t = setTimeout(() => syncNetease(), 9000); return () => clearTimeout(t) }, [syncNetease])
 
   const musicAct = useCallback(async (a: MusicAction) => {
     const m = musicRef.current
@@ -641,6 +650,33 @@ export default function App() {
     }
   }, [stage, heights, rootSize, settingsOpen, active?.url, active?.id, pooledIds, bookmarkVisible, settings.musicEnabled, playlistOpen, settings.winBtnPos, settings.winBtnStyle])
 
+  // 图层看门狗：启动 3 秒检查 search/corner/music 就绪，缺失则 force
+  // 重定位 + 重载图层页面；8 秒仍缺失在主界面显示错误与重试按钮。
+  useEffect(() => {
+    if (!inTauri) return
+    logBoot('主界面挂载，等待图层就绪')
+    const need = ['search', 'corner', 'music']
+    const retry = () => {
+      lastLayout.current = ''
+      invoke('reload_chrome_layers').catch(() => {})
+      logBoot('看门狗重试：重载图层并强制重定位')
+    }
+    const t1 = setTimeout(() => {
+      const missing = need.filter((k) => !readyKinds.current.has(k))
+      logBoot(missing.length ? `3秒检查：图层未就绪 ${missing.join(',')}` : '3秒检查：图层全部就绪')
+      if (missing.length) retry()
+    }, 3000)
+    const t2 = setTimeout(() => {
+      const missing = need.filter((k) => !readyKinds.current.has(k))
+      if (missing.length) {
+        logBoot(`8秒检查：图层仍未就绪 ${missing.join(',')}`)
+        setLayerError(`顶部/底部图层加载失败（${missing.join('、')}），点重试恢复；详情在设置→关于的启动日志。`)
+      }
+    }, 8000)
+    return () => { clearTimeout(t1); clearTimeout(t2) }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
   // 舞台尺寸跟踪
   useEffect(() => {
     const el = stageRef.current
@@ -703,7 +739,14 @@ export default function App() {
           openUnique(e.payload.url, e.payload.title)
         } else openInNewTab(e.payload.url, e.payload.title)
       }))
-      reg(await listen('chrome-ready', () => broadcast(true)))
+      reg(await listen<{ kind?: string }>('chrome-ready', (e) => {
+        if (e.payload?.kind) {
+          readyKinds.current.add(e.payload.kind)
+          logBoot(`图层 ${e.payload.kind} 就绪`)
+          if (['search', 'corner', 'music'].every((k) => readyKinds.current.has(k))) setLayerError(null)
+        }
+        broadcast(true)
+      }))
       reg(await listen<{ url: string; title?: string }>('chrome-open', (e) => openSmart(e.payload.url, e.payload.title)))
       reg(await listen<{ url: string; title?: string }>('chrome-open-new', (e) => openUnique(e.payload.url, e.payload.title)))
       reg(await listen<MusicAction>('chrome-music', (e) => { musicAct(e.payload) }))
@@ -1084,6 +1127,24 @@ export default function App() {
               <button className="shrink-0" onClick={() => setCacheBanner(false)}>知道了</button>
             </div>
           )}
+          {layerError && (
+            <div className="anim-fade absolute top-4 left-1/2 z-40 flex max-w-[640px] -translate-x-1/2 items-center gap-3 rounded-xl px-5 py-3 text-sm shadow-xl"
+              style={{ background: '#b42318', color: '#fff' }}>
+              <span>{layerError}</span>
+              <button className="shrink-0 rounded-lg bg-white px-3 py-1.5 font-semibold text-black"
+                onClick={() => {
+                  setLayerError(null)
+                  readyKinds.current.clear()
+                  lastLayout.current = ''
+                  if (inTauri) invoke('reload_chrome_layers').catch(() => {})
+                  logBoot('用户点重试：重载图层')
+                  setTimeout(() => {
+                    const missing = ['search', 'corner', 'music'].filter((k) => !readyKinds.current.has(k))
+                    if (missing.length) setLayerError(`图层仍未恢复（${missing.join('、')}），请把设置→关于的启动日志发给开发者。`)
+                  }, 5000)
+                }}>重试</button>
+            </div>
+          )}
           {navError && (
             <div className="anim-fade absolute bottom-4 left-1/2 z-40 max-w-[640px] -translate-x-1/2 rounded-xl px-5 py-3 text-sm shadow-xl"
               style={{ background: 'var(--text)', color: 'var(--panel-solid)' }}>
@@ -1178,6 +1239,8 @@ function SettingsPage(props: {
 }) {
   const { settings: s, update, page, setPage } = props
   const [confirmClear, setConfirmClear] = useState(false)
+  const [startupLog, setStartupLog] = useState('')
+  const [logMsg, setLogMsg] = useState('')
   const pages = ['通用', '账号与同步', '展示', '外观', '通知', '隐私', '快捷键', '关于']
   return (
     <div data-theme={s.theme} className="scroll-thin h-full overflow-y-auto px-10 py-8" style={{ background: 'var(--panel-solid)', color: 'var(--text)' }}>
@@ -1404,10 +1467,24 @@ function SettingsPage(props: {
 
         {page === '关于' && <>
           <Card title="混流 HunFlow" desc="JetBrains 岛屿风格的极简标签页软件：主面板访问资料，左侧标签，书签单行切换，音乐默认不开启。">
-            <Row title="版本"><span className="mono text-sm">v0.1.7</span></Row>
+            <Row title="版本"><span className="mono text-sm">v0.1.9</span></Row>
             <Row title="名字" desc="混流 HunFlow，以混屿的「混」起名"><span /></Row>
             <Row title="归属"><span className="text-sm">© 2026 混屿工作室 · chuxians</span></Row>
             <Row title="说明" desc="个人开源项目，完全免费。收费卖本工具的一律是骗子，请只从官方仓库下载。"><span /></Row>
+          </Card>
+          <Card title="启动日志" desc="图层就绪与启动耗时分段记录，出问题时复制发给开发者定位。">
+            <div className="flex gap-2 pb-2">
+              <button className="flex h-8 items-center rounded-lg border px-4 text-sm" style={{ borderColor: 'var(--border)', background: 'var(--panel)' }} onClick={async () => {
+                const text = inTauri ? await invoke<string>('read_startup_log').catch(() => '') : '网页预览无日志'
+                setStartupLog(text || '暂无日志')
+              }}>查看日志</button>
+              <button className="flex h-8 items-center rounded-lg border px-4 text-sm" style={{ borderColor: 'var(--border)', background: 'var(--panel)' }} onClick={async () => {
+                const text = startupLog || (inTauri ? await invoke<string>('read_startup_log').catch(() => '') : '')
+                try { await navigator.clipboard.writeText(text); setLogMsg('启动日志已复制。') } catch { setLogMsg('复制失败，请展开日志手动复制。') }
+              }}>复制日志</button>
+            </div>
+            {logMsg && <p className="pb-2 text-sm" style={{ color: 'var(--text-2)' }}>{logMsg}</p>}
+            {startupLog && <pre className="mono max-h-64 overflow-auto whitespace-pre-wrap rounded-lg border p-3 text-[12px] leading-relaxed" style={{ borderColor: 'var(--border)', background: 'var(--panel)' }}>{startupLog}</pre>}
           </Card>
         </>}
       </div>
