@@ -154,7 +154,7 @@ export default function App() {
   // 再补两次（代理晚启动、登录 cookie 刚写入时第二次常能通）
   useEffect(() => {
     const ts = [6000, 20000, 45000].map((ms) => setTimeout(() => {
-      if (!accountRef.current.google?.loggedIn) fetchAccount()
+      if (!accountRef.current.google?.loggedIn || !accountRef.current.microsoft?.loggedIn) fetchAccount()
     }, ms))
     return () => ts.forEach(clearTimeout)
   }, [fetchAccount])
@@ -748,6 +748,8 @@ export default function App() {
   // 浮层图层布局：白色面板大小永不变，浮层矩形紧贴组件本身。
   // 边界变化才调用 Rust，静止零调用。
   const lastLayout = useRef('')
+  const lastBoundsAt = useRef(0)
+  const boundsTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   useEffect(() => {
     if (!inTauri) return
     // 右上角图层宽度随窗口按钮位置/样式变：右侧时按钮+固定+账号
@@ -803,6 +805,16 @@ export default function App() {
     }
     const json = JSON.stringify(rects)
     if (json === lastLayout.current) return
+    // bounds 节流：侧栏展开/收起动画时 stage 每帧变化，旧版每帧对
+    // 四个图层发 bounds + Rust 写日志，是响应慢来源之一。合并到
+    // 最多每 50ms 一批，尾随保证动画结束的最终矩形一定应用。
+    const nowMs = performance.now()
+    if (nowMs - lastBoundsAt.current < 50) {
+      if (boundsTimer.current) clearTimeout(boundsTimer.current)
+      boundsTimer.current = setTimeout(() => setLayoutTick((t) => t + 1), 55)
+      return
+    }
+    lastBoundsAt.current = nowMs
     const prev = lastLayout.current ? JSON.parse(lastLayout.current) : {}
     lastLayout.current = json
     for (const [label, r] of Object.entries(rects)) {
@@ -917,7 +929,7 @@ export default function App() {
           // 登录后回到网易云页，自动同步真实歌单
           setTimeout(() => syncNetease(), 1500)
         }
-        if (/google\.com|microsoftonline\.com|microsoft\.com/.test(e.payload.url)) {
+        if (/google\.com|microsoftonline\.com|microsoft\.com|live\.com/.test(e.payload.url)) {
           // 登录后自动获取头像和名字，右上角不再显示未登录
           setTimeout(() => fetchAccount(), 1500)
         }

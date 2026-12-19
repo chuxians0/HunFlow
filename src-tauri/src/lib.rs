@@ -144,8 +144,31 @@ fn webview_set_bounds(
     match applied {
         Ok(()) => {
             state.bounds_applied.lock().unwrap().insert(label.clone(), key);
-            if label == "content" || label.starts_with("content-") {
-                log_line(&app, &format!("bounds 已应用：{label} {key:?}"));
+            // bounds 日志限流：侧栏动画时每帧四视图 bounds 刷屏，
+            // 写文件本身就是响应慢来源之一。同图层 2 秒内只记一次，
+            // 显隐变化必记；被抑制次数合并进下一条。
+            {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static LAST_LOG_MS: Mutex<Option<HashMap<String, (u64, bool, u64)>>> = Mutex::new(None);
+                static SUPPRESSED: AtomicU64 = AtomicU64::new(0);
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64).unwrap_or(0);
+                let mut guard = LAST_LOG_MS.lock().unwrap();
+                let map = guard.get_or_insert_with(HashMap::new);
+                let (last, last_vis, _) = map.get(&label).copied().unwrap_or((0, !visible, 0));
+                if visible != last_vis || now.saturating_sub(last) >= 2000 {
+                    let suppressed = SUPPRESSED.swap(0, Ordering::Relaxed);
+                    map.insert(label.clone(), (now, visible, 0));
+                    drop(guard);
+                    if suppressed > 0 {
+                        log_line(&app, &format!("bounds 已应用：{label} {key:?}（期间抑制 {suppressed} 条重复日志）"));
+                    } else if label == "content" || label.starts_with("content-") {
+                        log_line(&app, &format!("bounds 已应用：{label} {key:?}"));
+                    }
+                } else {
+                    SUPPRESSED.fetch_add(1, Ordering::Relaxed);
+                }
             }
             Ok(())
         }
@@ -1486,25 +1509,59 @@ struct AccountProfiles {
 }
 
 fn cookie_header_for(app: &AppHandle, urls: &[&str], container: &str) -> String {
-    // v0.2.3：旧版只读任意一个池视图（HashMap 顺序不定）。池视图共用
-    // 数据目录，但单个视图 cookies_for_url 可能返回空（视图刚创建/
-    // 尚未导航），真机已登录却检测不到。合并全部内容视图的 cookie，
-    // 按名字去重；只记录名字不记录值。
-    let mut seen = std::collections::HashSet::new();
-    let mut parts = vec![];
-    for wv in content_webviews_in(app, container) {
+    // v0.2.3：合并全部内容视图 cookie 按名去重（只记名字不记值）。
+    // v1.0.1 Microsoft 误报未登录：个人账号登录 cookie 在
+    // login.live.com / live.com 域，旧版只查 account.microsoft.com
+    // 等三个域且只读 M 容器；用户若在 Google 容器打开 Microsoft
+    // 登录页，cookie 就在 G 容器。现逐域名查、逐容器查并落每域名
+    // cookie 项数日志，优先本容器、无登录 cookie 时回退另一容器。
+    let other = if container == "microsoft" { "google" } else { "microsoft" };
+    let mut best: Option<(bool, usize, String)> = None; // (有登录cookie, 项数, header)
+    for cont in [container, other] {
+        let mut seen = std::collections::HashSet::new();
+        let mut parts = vec![];
+        let mut names: Vec<String> = vec![];
+        let views = content_webviews_in(app, cont);
+        let mut per_domain: Vec<String> = vec![];
         for u in urls {
-            let Ok(url) = u.parse::<tauri::Url>() else { continue };
-            if let Ok(cookies) = wv.cookies_for_url(url) {
-                for c in cookies {
-                    if seen.insert(c.name().to_string()) {
-                        parts.push(format!("{}={}", c.name(), c.value()));
+            let host = u.split('/').nth(2).unwrap_or(u).to_string();
+            let mut count = 0usize;
+            for wv in &views {
+                let Ok(url) = u.parse::<tauri::Url>() else { continue };
+                if let Ok(cookies) = wv.cookies_for_url(url) {
+                    for c in cookies {
+                        count += 1;
+                        if seen.insert(c.name().to_string()) {
+                            names.push(c.name().to_string());
+                            parts.push(format!("{}={}", c.name(), c.value()));
+                        }
                     }
                 }
             }
+            per_domain.push(format!("{host}:{count}"));
+        }
+        let has_auth = names.iter().any(|n| {
+            let n = n.as_str();
+            n == "SID" || n.contains("PSID") || n == "SAPISID"
+                || ["ESTSAUTH", "ESTSAUTHPERSISTENT", "MSPAuth", "MSPProf",
+                    "RPSSecAuth", "WLSSC", "MSAAUTH", "__Host-MSAAUTH",
+                    "FedAuth", "rtFa"].contains(&n)
+                || n.starts_with(".AspNetCore.Cookies")
+        });
+        log_line(app, &format!(
+            "账号检测 cookie[{cont} 容器, {} 个视图] {} 登录cookie={}",
+            views.len(), per_domain.join(" "), if has_auth { "有" } else { "无" }));
+        let cand = (has_auth, parts.len(), parts.join("; "));
+        let better = match &best {
+            None => true,
+            Some((ba, bc, _)) => (cand.0 && !ba) || (cand.0 == *ba && cand.1 > *bc),
+        };
+        if better { best = Some(cand); }
+        if best.as_ref().map(|b| b.0).unwrap_or(false) && cont == container {
+            break; // 本容器已有登录 cookie，不必再查另一容器
         }
     }
-    parts.join("; ")
+    best.map(|b| b.2).unwrap_or_default()
 }
 
 fn unescape_html_json(s: &str) -> String {
@@ -1992,57 +2049,96 @@ async fn microsoft_profile_once(app: &AppHandle) -> AccountProfile {
         avatar: None,
         error: None,
     };
+    // 个人账号登录 cookie 在 login.live.com/live.com，工作账号在
+    // login.microsoftonline.com，账号页在 account.microsoft.com：
+    // 逐域名都查（每域名项数落日志），容器回退在 cookie_header_for。
     let cookie = cookie_header_for(
         app,
         &[
+            "https://login.live.com/",
+            "https://live.com/",
+            "https://account.live.com/",
             "https://account.microsoft.com/",
             "https://login.microsoftonline.com/",
+            "https://login.microsoft.com/",
+            "https://outlook.live.com/",
             "https://www.microsoft.com/",
         ],
         "microsoft",
     );
-    let has_auth = ["ESTSAUTH", "ESTSAUTHPERSISTENT", "MSPAuth", "RPSSecAuth"]
-        .iter()
-        .any(|k| cookie.contains(k));
+    let has_auth = ["ESTSAUTH", "ESTSAUTHPERSISTENT", "MSPAuth", "MSPProf",
+        "RPSSecAuth", "WLSSC", "MSAAUTH", "__Host-MSAAUTH", "FedAuth", "rtFa",
+        ".AspNetCore.Cookies"]
+        .iter().any(|k| cookie.contains(k));
     log_line(app, &format!(
-        "账号检测 Microsoft：登录 cookie {}", if has_auth { "有" } else { "无" }));
-    if !has_auth {
+        "账号检测 Microsoft：登录 cookie {}，cookie 总长 {}",
+        if has_auth { "有" } else { "无" }, cookie.len()));
+    if cookie.is_empty() {
         p.error = Some("还没检测到 Microsoft 登录".into());
         return p;
     }
+    // 不只靠 cookie 名判定：带 cookie 请求账号页，以是否跳登录页
+    // + 能否解析邮箱/名字为准，避免已登录误报未登录。
     let client = match http_client(6) {
         Ok(c) => c,
-        Err(e) => {
-            p.error = Some(e);
-            return p;
-        }
+        Err(e) => { p.error = Some(e); return p; }
     };
     match client
         .get("https://account.microsoft.com/account/manage-my-account")
         .header("Cookie", &cookie)
         .header("Accept-Language", "zh-CN,zh;q=0.9")
-        .send()
-        .await
+        .send().await
     {
         Ok(resp) => {
+            let status = resp.status().as_u16();
+            let final_url = resp.url().to_string();
             let text = resp.text().await.unwrap_or_default();
             let clean = unescape_html_json(&text);
-            p.logged_in = true;
-            if let Some(email) = find_email(&clean) {
-                p.email = email.clone();
-                p.avatar = Some(format!(
-                    "https://outlook.office.com/owa/service.svc/s/GetPersonaPhoto?email={}&size=HR96x96",
-                    email.replace('@', "%40")
-                ));
-            }
-            p.name = json_str_value(&clean, "displayName")
+            let email = find_email(&clean);
+            let name = json_str_value(&clean, "displayName")
+                .or_else(|| json_str_value(&clean, "fullName"))
+                .or_else(|| json_str_value(&clean, "preferredName"))
                 .or_else(|| json_str_value(&clean, "name"))
-                .and_then(|n| valid_name(&n))
-                .unwrap_or_else(|| "Microsoft 账号·已登录".to_string());
+                .and_then(|n| valid_name(&n));
+            let on_login_page = final_url.contains("login.live.com")
+                || final_url.contains("login.microsoftonline.com")
+                || final_url.contains("login.microsoft.com");
+            log_line(app, &format!(
+                "账号检测 Microsoft 账号页：HTTP {status}，最终地址 {}，响应 {} 字节，邮箱{} 名字{}",
+                final_url.split('?').next().unwrap_or(""),
+                text.len(),
+                if email.is_some() { "已提取" } else { "未提取" },
+                if name.is_some() { "已提取" } else { "未提取" }));
+            if on_login_page && email.is_none() && name.is_none() && !has_auth {
+                p.error = Some("还没检测到 Microsoft 登录".into());
+                return p;
+            }
+            if !on_login_page || email.is_some() || name.is_some() || has_auth {
+                p.logged_in = true;
+                if let Some(email) = email {
+                    p.avatar = Some(format!(
+                        "https://outlook.office.com/owa/service.svc/s/GetPersonaPhoto?email={}&size=HR96x96",
+                        email.replace('@', "%40")));
+                    p.email = email;
+                }
+                p.name = name.unwrap_or_else(|| "Microsoft 账号·已登录".to_string());
+                return p;
+            }
+            p.error = Some("还没检测到 Microsoft 登录".into());
             p
         }
         Err(e) => {
-            p.error = Some(friendly_net_error("Microsoft 账号", &e));
+            log_line(app, &format!(
+                "账号检测 Microsoft 账号页请求失败：timeout={} connect={} status={:?}",
+                e.is_timeout(), e.is_connect(), e.status().map(|s| s.as_u16())));
+            if has_auth {
+                // 有登录 cookie 但网络失败：如实显示已登录，不误报未登录
+                p.logged_in = true;
+                p.name = "Microsoft 账号·已登录".into();
+                p.error = Some(friendly_net_error("Microsoft 账号", &e));
+            } else {
+                p.error = Some(friendly_net_error("Microsoft 账号", &e));
+            }
             p
         }
     }
@@ -2061,7 +2157,7 @@ async fn google_profile(app: &AppHandle) -> AccountProfile {
 
 async fn microsoft_profile(app: &AppHandle) -> AccountProfile {
     let mut p = microsoft_profile_once(app).await;
-    if !p.logged_in && p.error.as_deref().map(|e| e.contains("网络或代理")).unwrap_or(false) {
+    if !p.logged_in && p.error.as_deref().map(|e| e.contains("网络或代理") || e.contains("还没检测到")).unwrap_or(false) {
         tokio::time::sleep(std::time::Duration::from_millis(700)).await;
         p = microsoft_profile_once(app).await;
     }

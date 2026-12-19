@@ -55,6 +55,8 @@ jobs:
             echo "- 设置→通用新增「开机自启动」开关：写入当前用户注册表 Run 项（HKCU，不需要管理员权限），指向当前安装路径；开关状态以注册表为准，打开设置自动回读同步。"
             echo "- 可选「自启动时最小化」静默启动：开机后最小化到任务栏不弹窗，点任务栏图标恢复。"
             echo "- 卸载时安装包删除自启动注册表项，不残留。"
+            echo "- Microsoft 已登录却检测不到修复：逐域名查 login.live.com/live.com/account.microsoft.com/microsoftonline.com 等 cookie 并落每域名项数日志，M 容器无登录 cookie 时回退另一容器，带 cookie 请求账号页以是否跳登录页判定，不误报未登录；登录后自动补检。"
+            echo "- 响应优化：侧栏动画期间 bounds 节流合并（每 50ms 一批、最终矩形必达），bounds 日志限流合并，不再每帧刷屏写文件。"
             echo
             echo "### v1.0.0 全面验证版"
             echo "- 网站图标多源真实识别：页面声明图标、/favicon.ico、apple-touch-icon、Google/DuckDuckGo 服务，Rust 走系统代理抓取验图片格式并缓存，字母占位只作最后兜底且失败原因落启动日志。"
