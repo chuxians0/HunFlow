@@ -2,14 +2,15 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { Favicon, hostOf } from './Favicon'
 import { ContainerLogo, GoogleLogo, MicrosoftLogo } from './logos'
 import {
-  containerOfEngine, flattenBookmarks, toUrl,
+  containerOfEngine, flattenBookmarks, inTauri, invoke, toUrl,
   type BmNode, type BookmarkSource, type Container, type Settings, type TopState,
 } from './shared'
 
 // v1.1.0 瘦身：顶部工具栏 / 书签行 / 搜索建议 / 文件夹下拉全部在
 // 主界面 DOM 内渲染，不再有 search/corner/bookmark/music/playlist
-// 子 WebView 图层。建议与下拉展开时在文档流内增高、把内容 WebView
-// 推下去（App 按 stage 矩形同步 bounds），简单可靠、点击即响应。
+// 子 WebView 图层。v1.1.2：搜索建议与书签下拉改绝对定位浮层覆盖，
+// 不在文档流里增高，主面板 stage 矩形打开前后不变；浮层打开时
+// App 临时隐藏内容 WebView（矩形不变）避免原生网页层盖住浮层。
 
 export type TopCallbacks = {
   openSmart: (url: string, title?: string, container?: Container) => void
@@ -18,13 +19,15 @@ export type TopCallbacks = {
   openSettings: (page: string) => void
   showBookmarks: () => void
   keepBookmarks: () => void
-  hideBookmarks: () => void
+  hideBookmarks: (immediate?: boolean) => void
   history: (action: 'back' | 'forward' | 'reload' | 'stop') => void
   clearCacheReload: () => void
   winAction: (action: 'min' | 'max' | 'close') => void
   dragWindow: (e: React.MouseEvent) => void
   closeNotif: () => void
   onSearchOpen: (open: boolean) => void
+  onDropdownOpen: (open: boolean) => void
+  setDomOverlay: (kind: string, open: boolean) => void
 }
 
 const animClass = (s: Settings) => (!s.macAnim ? 'no-anim' : s.reduceMotion ? 'reduce-motion' : '')
@@ -63,6 +66,9 @@ export function TopBar({ state, cb }: { state: TopState; cb: TopCallbacks }) {
   const [sel, setSel] = useState(0)
   const [canForward, setCanForward] = useState(false)
   const inputRef = useRef<HTMLInputElement>(null)
+  const searchBoxRef = useRef<HTMLDivElement>(null)
+  const [overlayFailed, setOverlayFailed] = useState(false)
+  const suggestShownRef = useRef(false)
   const longPressRef = useRef(false)
 
   useEffect(() => { if (!focused) setValue(state.activeUrl) }, [state.activeUrl, focused])
@@ -158,6 +164,26 @@ export function TopBar({ state, cb }: { state: TopState; cb: TopCallbacks }) {
 
   const open = focused && suggestions.length > 0
   useEffect(() => { cb.onSearchOpen(open) }, [open]) // eslint-disable-line react-hooks/exhaustive-deps
+  // Chrome 式浮层：建议渲染在 overlay 子 WebView 浮在网页之上，
+  // 网页不移动不收缩；overlay 失败才回退 DOM 浮层（App 临时藏网页）
+  const domSuggest = open && (!inTauri || overlayFailed)
+  useEffect(() => { cb.setDomOverlay('suggest', domSuggest) }, [domSuggest]) // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (!inTauri || overlayFailed) return
+    if (open) {
+      const r = searchBoxRef.current?.getBoundingClientRect()
+      if (!r) return
+      suggestShownRef.current = true
+      invoke('overlay_show', {
+        x: Math.round(r.x), y: 46, width: Math.round(r.width),
+        height: suggestions.length * 40 + 12,
+        payload: { kind: 'suggest', theme: s.theme, items: suggestions, sel },
+      }).catch(() => { suggestShownRef.current = false; setOverlayFailed(true) })
+    } else if (suggestShownRef.current) {
+      suggestShownRef.current = false
+      invoke('overlay_hide').catch(() => {})
+    }
+  }, [open, suggestions, sel, overlayFailed, s.theme])
   useEffect(() => { setSel(0) }, [value])
 
   const submit = (url?: string, title?: string) => {
@@ -169,6 +195,26 @@ export function TopBar({ state, cb }: { state: TopState; cb: TopCallbacks }) {
     inputRef.current?.blur()
   }
 
+  const submitRef = useRef(submit)
+  submitRef.current = submit
+  const suggestionsRef = useRef(suggestions)
+  suggestionsRef.current = suggestions
+  useEffect(() => {
+    if (!inTauri) return
+    let un: (() => void) | undefined
+    let cancelled = false
+    ;(async () => {
+      const { listen } = await import('@tauri-apps/api/event')
+      const u = await listen<{ type: string; index?: number }>('overlay-action', (e) => {
+        if (e.payload.type !== 'suggest') return
+        const it = suggestionsRef.current[e.payload.index ?? -1]
+        if (it) submitRef.current(it.url, it.title)
+      })
+      if (cancelled) u(); else un = u
+    })()
+    return () => { cancelled = true; un?.() }
+  }, [])
+
   const g = state.account.google
   const m = state.account.microsoft
   const acct = g?.loggedIn ? g : m?.loggedIn ? m : null
@@ -176,7 +222,8 @@ export function TopBar({ state, cb }: { state: TopState; cb: TopCallbacks }) {
 
   return (
     <div data-theme={s.theme} className={`relative shrink-0 ${animClass(s)}`}
-      onMouseEnter={() => cb.showBookmarks()}>
+      onMouseEnter={() => cb.showBookmarks()}
+      onMouseLeave={() => cb.hideBookmarks()}>
       <div className="flex h-[42px] items-center gap-2 px-3"
         onMouseDown={cb.dragWindow}
         onDoubleClick={(e) => {
@@ -221,7 +268,7 @@ export function TopBar({ state, cb }: { state: TopState; cb: TopCallbacks }) {
         </div>
         {/* 搜索框居中，左右留白自动分配 */}
         <div className="flex min-w-0 flex-1 justify-center px-2">
-          <div className="flex h-8 w-full max-w-[888px] min-w-0 items-center gap-1 overflow-hidden rounded-lg border pr-[3px] pl-0.5 shadow-sm"
+          <div ref={searchBoxRef} className="flex h-8 w-full max-w-[888px] min-w-0 items-center gap-1 overflow-hidden rounded-lg border pr-[3px] pl-0.5 shadow-sm"
             style={{ background: 'var(--panel-solid)', borderColor: 'var(--border-strong)' }}>
             <button title="搜索" className="btn" style={{ color: 'var(--muted)', width: 28, height: 26 }} onClick={() => submit()}>
               <Icon circle d="m20 20-3.8-3.8" />
@@ -304,9 +351,9 @@ export function TopBar({ state, cb }: { state: TopState; cb: TopCallbacks }) {
         {s.winBtnPos === 'right' && <WinButtons s={s} cb={cb} />}
       </div>
 
-      {/* 搜索建议：文档流内展开，推下内容区，不做浮层 */}
-      {open && (
-        <div className="anim-pop mx-auto mb-2 w-[min(888px,calc(100%-24px))] rounded-xl border p-1.5 shadow-lg"
+      {/* 搜索建议：绝对定位浮层覆盖，主面板尺寸位置不变 */}
+      {domSuggest && (
+        <div data-testid="search-suggestions" className="anim-pop absolute top-[46px] right-0 left-0 z-50 mx-auto w-[min(888px,calc(100%-24px))] rounded-xl border p-1.5 shadow-lg"
           style={{ background: 'var(--panel-solid)', borderColor: 'var(--border)' }}>
           {suggestions.map((it, i) => (
             <button
@@ -333,10 +380,10 @@ export function TopBar({ state, cb }: { state: TopState; cb: TopCallbacks }) {
         </div>
       )}
 
-      {/* 通知预览：文档流内展开，不做浮层 */}
+      {/* 通知预览：绝对定位浮层覆盖，不挤压主面板 */}
       {notif && s.notifPos !== 'off' && (
-        <div className="anim-notif mb-2 ml-auto w-[360px] max-w-[calc(100%-24px)] rounded-xl border p-4 shadow-lg"
-          style={{ background: 'var(--panel-solid)', borderColor: 'var(--border)', marginRight: 12 }}>
+        <div className="anim-notif absolute top-[46px] right-3 z-50 w-[360px] max-w-[calc(100%-24px)] rounded-xl border p-4 shadow-lg"
+          style={{ background: 'var(--panel-solid)', borderColor: 'var(--border)' }}>
           <div className="flex items-center gap-2 text-xs tracking-wider" style={{ color: 'var(--muted)' }}>
             <span className="font-bold text-red-500">M</span>新邮件
             <button className="btn ml-auto" onClick={cb.closeNotif}>×</button>
@@ -395,12 +442,70 @@ export function BookmarkRow({ state, cb }: { state: TopState; cb: TopCallbacks }
     return () => window.removeEventListener('keydown', onKey)
   }, [])
 
+  // 下拉打开状态上报 App：浮层覆盖期间临时隐藏内容 WebView，
+  // 主面板矩形不变；组件卸载（书签行收起）时确保恢复。
+  useEffect(() => { cb.onDropdownOpen(!!openFolder) }, [openFolder]) // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => () => cb.onDropdownOpen(false), []) // eslint-disable-line react-hooks/exhaustive-deps
+
+  const rootRef = useRef<HTMLDivElement>(null)
+  const [overlayFailed, setOverlayFailed] = useState(false)
+  const dropdownShownRef = useRef(false)
+  const domDropdown = !!openFolder && (!inTauri || overlayFailed)
+  useEffect(() => { cb.setDomOverlay('bookmark', domDropdown) }, [domDropdown]) // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (!inTauri || overlayFailed) return
+    if (openFolder?.node.children) {
+      const r = rootRef.current?.getBoundingClientRect()
+      if (!r) return
+      dropdownShownRef.current = true
+      invoke('overlay_show', {
+        x: Math.round(r.x), y: Math.round(r.bottom),
+        width: Math.round(Math.min(560, r.width)),
+        height: Math.min(320, openFolder.node.children.length * 36 + 12),
+        payload: { kind: 'bookmark', theme: s.theme, name: openFolder.node.name, items: openFolder.node.children },
+      }).catch(() => { dropdownShownRef.current = false; setOverlayFailed(true) })
+    } else if (dropdownShownRef.current) {
+      dropdownShownRef.current = false
+      invoke('overlay_hide').catch(() => {})
+    }
+  }, [openFolder, overlayFailed, s.theme])
+  const openBookmarkRef = useRef<(url: string, name: string) => void>(() => {})
+  useEffect(() => {
+    if (!inTauri) return
+    let un: (() => void) | undefined
+    let cancelled = false
+    ;(async () => {
+      const { listen } = await import('@tauri-apps/api/event')
+      const u = await listen<{ type: string; url?: string; name?: string }>('overlay-action', (e) => {
+        if (e.payload.type === 'bookmark' && e.payload.url) {
+          openBookmarkRef.current(e.payload.url, e.payload.name || '')
+        }
+      })
+      if (cancelled) u(); else un = u
+    })()
+    return () => { cancelled = true; un?.() }
+  }, [])
+  useEffect(() => {
+    if (!openFolder) return
+    const onDown = (e: MouseEvent) => {
+      if (!rootRef.current?.contains(e.target as Node)) setOpenFolder(null)
+    }
+    document.addEventListener('mousedown', onDown)
+    return () => document.removeEventListener('mousedown', onDown)
+  }, [openFolder])
+
   const openBookmark = (n: BmNode) => {
     if (!n.url) return
     setOpenFolder(null)
     // 书签 G/M 行决定容器：Google 书签进 Google 容器，Microsoft 收藏进 Edge 容器
     cb.openSmart(n.url, n.name, source)
-    cb.hideBookmarks()
+    cb.hideBookmarks(true)
+  }
+
+  openBookmarkRef.current = (url, name) => {
+    setOpenFolder(null)
+    cb.openSmart(url, name, source)
+    cb.hideBookmarks(true)
   }
 
   // 文件夹内容：子文件夹点击在面板内展开（不再悬停飞出，避免被网页层盖住）
@@ -435,7 +540,7 @@ export function BookmarkRow({ state, cb }: { state: TopState; cb: TopCallbacks }
   )
 
   return (
-    <div data-theme={s.theme} className={`relative shrink-0 ${animClass(s)}`}
+    <div ref={rootRef} data-testid="bookmark-row" data-theme={s.theme} className={`relative shrink-0 ${animClass(s)}`}
       onMouseEnter={() => cb.keepBookmarks()}
       onMouseLeave={() => { if (!openFolder) cb.hideBookmarks() }}>
       <div className="anim-fade flex h-[42px] items-center gap-1 overflow-hidden border px-3"
@@ -528,11 +633,11 @@ export function BookmarkRow({ state, cb }: { state: TopState; cb: TopCallbacks }
           <button title="收起文件夹" className="btn shrink-0" onClick={() => setOpenFolder(null)}>×</button>
         )}
       </div>
-      {/* 文件夹下拉：文档流内展开推下网页，最高 320px 内滚 */}
-      {openFolder?.node.children && (
-        <div className="anim-pop scroll-thin max-h-[320px] overflow-y-auto border px-1.5 py-1.5"
+      {/* 文件夹下拉：绝对定位浮层覆盖网页，最高 320px 内滚，主面板不变 */}
+      {domDropdown && openFolder?.node.children && (
+        <div data-testid="bookmark-dropdown" className="anim-pop scroll-thin absolute top-full left-0 z-50 max-h-[320px] w-[min(560px,100%)] overflow-y-auto rounded-b-xl border px-1.5 py-1.5 shadow-lg"
           style={{ background: 'var(--panel-solid)', borderColor: 'var(--border)', borderTop: 'none' }}>
-          <div className="max-w-[560px]">{menuItems(openFolder.node.children, 0)}</div>
+          <div>{menuItems(openFolder.node.children, 0)}</div>
         </div>
       )}
     </div>

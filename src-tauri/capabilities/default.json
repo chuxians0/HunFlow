@@ -1,6 +1,6 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
-  "description": "HunFlow main window (single window, DOM top bar, content webviews only)",
+  "description": "HunFlow main window + overlay dropdown webview",
   "identifier": "default",
   "permissions": [
     "core:default",
@@ -17,6 +17,7 @@
     "main"
   ],
   "webviews": [
-    "main"
+    "main",
+    "overlay"
   ]
 }

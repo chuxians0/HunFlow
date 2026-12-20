@@ -96,7 +96,9 @@ export default function App() {
   const showBookmarksTemp = useCallback(() => {
     if (bmTimer.current) clearTimeout(bmTimer.current)
     setBmOpen(true)
-    bmTimer.current = setTimeout(() => setBmOpen(false), 2600)
+    // 超时隐藏必须同时置 bmDismissed：新标签页靠 isBlank 常显，
+    // 只关 bmOpen 的话取消固定后 hover 回来就再也藏不掉（真机反馈）。
+    bmTimer.current = setTimeout(() => { setBmOpen(false); setBmDismissed(true) }, 2600)
   }, [])
   const keepBookmarks = useCallback(() => {
     if (bmTimer.current) clearTimeout(bmTimer.current)
@@ -105,9 +107,12 @@ export default function App() {
   const hideBookmarksNow = useCallback(() => {
     if (bmTimer.current) clearTimeout(bmTimer.current)
     setBmOpen(false)
+    setBmDismissed(true)
   }, [])
   const [stage, setStage] = useState({ x: 246, y: 14, w: 800, h: 600 })
   const [searchOpen, setSearchOpen] = useState(false)
+  const [bmDropdownOpen, setBmDropdownOpen] = useState(false)
+  const [domOverlays, setDomOverlays] = useState<ReadonlySet<string>>(new Set())
   const [sidebarHover, setSidebarHover] = useState(false)
   const [pageLoading, setPageLoading] = useState(false)
   const [histOpen, setHistOpen] = useState(() => localStorage.getItem('hunflow-hist-open') !== '0')
@@ -294,7 +299,7 @@ export default function App() {
     const tab0 = tabsRef.current.find((t) => t.id === tabId)
     const cont: Container = tab0 && !tab0.url && container ? container : tab0 ? tabContainer(tab0) : container || 'google'
     // 高亮先行：先切标签再后台导航，不等页面加载
-    setTabs((ts) => ts.map((t) => (t.id === tabId ? { ...t, url, title: title || hostOf(url), container: cont } : t)))
+    setTabs((ts) => ts.map((t) => (t.id === tabId ? { ...t, url, title: title && title !== '新标签页' ? title : hostOf(url), container: cont } : t)))
     setActiveId(tabId)
     setSettingsOpen(false)
     setPageLoading(true)
@@ -426,9 +431,10 @@ export default function App() {
       else navigate(existing.id, url, title, cont)
       return
     }
-    if (active && !active.url) navigate(active.id, url, title, cont)
+    const cur = tabsRef.current.find((t) => t.id === activeIdRef.current)
+    if (cur && !cur.url) navigate(cur.id, url, title, cont)
     else openInNewTab(url, title, cont)
-  }, [active, navigate, openInNewTab, touchPool])
+  }, [navigate, openInNewTab, touchPool])
 
   const switchTab = useCallback((t: Tab) => {
     // 切换即时响应：高亮先行；池里有页面只切显隐，不重新加载
@@ -478,7 +484,7 @@ export default function App() {
   // 搜索建议展开时藏起书签行，避免顶部区域叠太高；固定时强制常显
   const bookmarkVisible = !settingsOpen &&
     (settings.bookmarkPinned ||
-      (!searchOpen && settings.bookmarkRows !== 'hidden' &&
+      (settings.bookmarkRows !== 'hidden' &&
         (settings.bookmarkMode === 'always' ||
           (settings.bookmarkMode === 'auto' && !bmDismissed && (bmOpen || isBlank)))))
 
@@ -495,9 +501,12 @@ export default function App() {
   }), [settings, bookmarks, active?.url, tabs, notif, account, browserSync, pageLoading])
 
   // 内容 WebView 布局：只同步内容层（双容器回退 + 标签池），
-  // 精确贴合主面板 stage 矩形。顶部栏/书签/建议在 DOM 文档流内
-  // 增高时 stage 自动变矮，这里按新矩形把网页推下去。
+  // 精确贴合主面板 stage 矩形（书签栏下方开始，顶部不重叠工具栏）。
+  // Chrome 式浮层：建议/下拉在 overlay 子 WebView 浮在网页之上，
+  // 网页不移动不收缩不隐藏；只有 overlay 失败回退 DOM 浮层时
+  // 才临时隐藏网页层（矩形仍不变）。
   // 边界变化才调用 Rust，静止零调用。
+  const overlayOpen = domOverlays.size > 0
   const lastLayout = useRef('')
   const lastBoundsAt = useRef(0)
   const boundsTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -507,11 +516,11 @@ export default function App() {
       // 双容器共用回退视图各一个，活动标签在池里时都隐藏
       content: {
         x: stage.x + 1, y: stage.y + 1, width: stage.w - 2, height: stage.h - 1,
-        visible: !settingsOpen && !!active?.url && tabContainer(active) === 'google' && !pooledIds.includes(active.id),
+        visible: !settingsOpen && !overlayOpen && !!active?.url && tabContainer(active) === 'google' && !pooledIds.includes(active.id),
       },
       'content-edge': {
         x: stage.x + 1, y: stage.y + 1, width: stage.w - 2, height: stage.h - 1,
-        visible: !settingsOpen && !!active?.url && tabContainer(active) === 'microsoft' && !pooledIds.includes(active.id),
+        visible: !settingsOpen && !overlayOpen && !!active?.url && tabContainer(active) === 'microsoft' && !pooledIds.includes(active.id),
       },
       // 池里每个标签一个 WebView（label 带容器前缀），只显示活动的
       ...Object.fromEntries(pooledIds.flatMap((id) => {
@@ -519,7 +528,7 @@ export default function App() {
         if (!t) return []
         return [[tabWebviewLabel(t), {
           x: stage.x + 1, y: stage.y + 1, width: stage.w - 2, height: stage.h - 1,
-          visible: !settingsOpen && active?.id === id,
+          visible: !settingsOpen && !overlayOpen && active?.id === id,
         }]]
       })),
     }
@@ -550,7 +559,7 @@ export default function App() {
       }
       apply(0)
     }
-  }, [stage, settingsOpen, active?.url, active?.id, pooledIds, layoutTick])
+  }, [stage, settingsOpen, overlayOpen, active?.url, active?.id, pooledIds, layoutTick])
 
   // 启动即出界面：顶部栏 DOM 直出，无图层就绪等待、无红横幅
   useEffect(() => { logBoot('主界面挂载，顶部栏 DOM 直出，无图层等待') }, [logBoot])
@@ -587,7 +596,9 @@ export default function App() {
       const { listen } = await import('@tauri-apps/api/event')
       reg(await listen<{ url: string; label?: string }>('content-url', (e) => {
         const tid = tabIdFromLabel(e.payload.label) || activeIdRef.current
-        setTabs((ts) => ts.map((t) => (t.id === tid ? { ...t, url: e.payload.url } : t)))
+        setTabs((ts) => ts.map((t) => (t.id === tid
+          ? { ...t, url: e.payload.url, title: !t.title || t.title === '新标签页' ? hostOf(e.payload.url) : t.title }
+          : t)))
         if (/google\.com|microsoftonline\.com|microsoft\.com|live\.com/.test(e.payload.url)) {
           // 登录后自动获取头像和名字，右上角不再显示未登录
           setTimeout(() => fetchAccount(), 1500)
@@ -606,7 +617,7 @@ export default function App() {
         const w = loadWatchRef.current.get(tid)
         if (w) { clearTimeout(w.timer); loadWatchRef.current.delete(tid) }
         if (tid === activeIdRef.current) setPageLoading(false)
-        setTabs((ts) => ts.map((t) => (t.id === tid && t.url ? { ...t, title: e.payload.title } : t)))
+        setTabs((ts) => ts.map((t) => (t.id === tid ? { ...t, title: e.payload.title } : t)))
       }))
       reg(await listen<{ url: string; title?: string; container?: Container }>('open-url', (e) => {
         // 页面内新窗口继承来源标签容器，不串容器；登录类弹窗只开一个
@@ -622,7 +633,7 @@ export default function App() {
       }))
     })()
     return () => { cancelled = true; uns.forEach((u) => u()) }
-  }, [activeId, active?.url, openInNewTab, openSmart, openUnique, fetchAccount])
+  }, []) // 只注册一次：反复重注册的空窗会丢标题事件（标签停在新标签页）
 
   // 主界面链接 / window.open 一律程序内新标签，绝不跳外部浏览器
   useEffect(() => {
@@ -679,10 +690,15 @@ export default function App() {
       else { setBmDismissed(true); hideBookmarksNow() }
     },
     openSettings: (page) => { setSettingsPage(page); setSettingsOpen(true) },
-    showBookmarks: () => { setBmDismissed(false); if (settings.bookmarkMode === 'auto' && !settings.bookmarkPinned && !isBlank) showBookmarksTemp() },
+    showBookmarks: () => { if (settings.bookmarkMode === 'auto' && !settings.bookmarkPinned) { setBmDismissed(false); showBookmarksTemp() } },
     keepBookmarks,
-    hideBookmarks: () => {
-      if (settings.bookmarkMode === 'auto' && !settings.bookmarkPinned && active?.url) hideBookmarksNow()
+    hideBookmarks: (immediate?: boolean) => {
+      if (settings.bookmarkMode !== 'auto' || settings.bookmarkPinned) return
+      if (immediate) { hideBookmarksNow(); return }
+      // 移开顶部/书签行延迟 500ms 隐藏：给鼠标从顶部滑进书签行
+      // 留出时间（进书签行 keepBookmarks 清掉计时），可反复多次。
+      if (bmTimer.current) clearTimeout(bmTimer.current)
+      bmTimer.current = setTimeout(() => { setBmOpen(false); setBmDismissed(true) }, 500)
     },
     history: (action) => {
       setPageLoading(action !== 'stop')
@@ -693,6 +709,20 @@ export default function App() {
     dragWindow,
     closeNotif: () => setNotif(null),
     onSearchOpen: setSearchOpen,
+    setDomOverlay: (kind: string, open: boolean) => {
+      setDomOverlays((prev) => {
+        if (prev.has(kind) === open) return prev
+        const next = new Set(prev)
+        if (open) next.add(kind); else next.delete(kind)
+        return next
+      })
+    },
+    onDropdownOpen: (open: boolean) => {
+      setBmDropdownOpen(open)
+      // 下拉关闭时鼠标多半已在行外、不会再触发 mouseLeave，
+      // 重新计时确保书签行最终隐藏（再 hover 进来会清掉计时）。
+      if (!open && settings.bookmarkMode === 'auto' && !settings.bookmarkPinned) showBookmarksTemp()
+    },
   }
 
   const animClass = !settings.macAnim ? 'no-anim' : settings.reduceMotion ? 'reduce-motion' : ''
@@ -899,7 +929,7 @@ export default function App() {
         {/* 主面板岛：白色网页占满到底部，无底部状态栏 */}
         <main className="relative flex min-w-0 flex-1 flex-col">
           {bookmarkVisible && <BookmarkRow state={topState} cb={cb} />}
-          <div ref={stageRef} className="relative min-h-0 w-full flex-1 overflow-hidden border"
+          <div ref={stageRef} data-testid="stage" className="relative min-h-0 w-full flex-1 overflow-hidden border"
             style={{ borderRadius: bookmarkVisible ? '0' : '18px 18px 0 0', background: 'var(--panel-solid)', borderColor: 'var(--border)' }}>
             {settingsOpen ? (
               <SettingsPage

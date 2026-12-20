@@ -1,6 +1,6 @@
 [package]
 name = "hunflow"
-version = "1.1.1"
+version = "1.1.2"
 description = "混流 HunFlow- 极简标签页软件"
 authors = ["chuxians0"]
 edition = "2021"
@@ -33,3 +33,5 @@ strip = true
 # （SMTC 媒体会话/图层 z 序）已整体移除。
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.39"
+# overlay 浮层提至内容 WebView 之上（SetWindowPos HWND_TOP）
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }

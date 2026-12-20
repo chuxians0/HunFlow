@@ -19,6 +19,8 @@ use tauri::{
 struct AppState {
     // 已应用到各子 WebView 的边界缓存，相同边界不重复调窗口 API
     bounds_applied: Mutex<HashMap<String, (i32, i32, u32, u32, bool)>>,
+    // 浮层 WebView 当前矩形（下拉展开子文件夹时只改高度）
+    overlay_rect: Mutex<Option<(f64, f64, f64, f64)>>,
 }
 
 const CHILD_LABELS: [&str; 2] = ["content", "content-edge"];
@@ -545,6 +547,125 @@ fn make_content_builder(
             }
             NewWindowResponse::Deny
         })
+}
+
+
+// ---------- v1.1.2 Chrome 式浮层：单个 overlay 子 WebView ----------
+// 浩平定标准和 Chrome 一样：地址栏建议下拉浮在网页之上、网页不
+// 移动不收缩、书签栏高度固定、网页区从书签栏下方开始。原生内容
+// WebView 在主界面 DOM 之上，DOM 浮层会被网页盖住，所以建议/书签
+// 下拉渲染在单个按需显示的 overlay 子 WebView 里并提至最前；
+// 网页层矩形全程不动。overlay 创建/显示失败时前端回退 DOM 浮层
+// 并临时隐藏网页层。
+#[cfg(windows)]
+fn bring_overlay_front(wv: &tauri::Webview) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    };
+    if let Ok(hwnd) = wv.hwnd() {
+        unsafe {
+            let _ = SetWindowPos(
+                HWND(hwnd.0),
+                Some(HWND_TOP),
+                0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+#[cfg(not(windows))]
+fn bring_overlay_front(_wv: &tauri::Webview) {}
+
+async fn ensure_overlay(app: &AppHandle) -> Result<(), String> {
+    if app.get_webview("overlay").is_some() {
+        return Ok(());
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    let app2 = app.clone();
+    app.run_on_main_thread(move || {
+        let r = (|| {
+            let main = app2.get_window("main").ok_or("主窗口不存在")?;
+            if app2.get_webview("overlay").is_some() {
+                return Ok(());
+            }
+            let builder = WebviewBuilder::new(
+                "overlay",
+                WebviewUrl::App("index.html?overlay=1".into()),
+            )
+            .additional_browser_args(&browser_args(&app2));
+            let wv = main
+                .add_child(builder, LogicalPosition::new(0.0, 0.0), LogicalSize::new(10.0, 10.0))
+                .map_err(|e| format!("创建浮层失败：{e}"))?;
+            watch_process_failed(&wv);
+            let _ = wv.hide();
+            Ok(())
+        })();
+        let _ = tx.send(r);
+    })
+    .map_err(|e| format!("浮层创建调度失败：{e}"))?;
+    rx.recv().map_err(|_| "浮层创建无响应".to_string())?
+}
+
+#[tauri::command]
+async fn overlay_show(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    payload: serde_json::Value,
+) -> Result<(), String> {
+    ensure_overlay(&app).await?;
+    *state.overlay_rect.lock().unwrap() = Some((x, y, width, height));
+    let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    let app2 = app.clone();
+    app.run_on_main_thread(move || {
+        let r = (|| {
+            let wv = app2.get_webview("overlay").ok_or("浮层不存在")?;
+            wv.set_position(Position::Logical(LogicalPosition::new(x, y)))
+                .map_err(|e| format!("浮层定位失败：{e}"))?;
+            wv.set_size(Size::Logical(LogicalSize::new(width.max(1.0), height.max(1.0))))
+                .map_err(|e| format!("浮层尺寸失败：{e}"))?;
+            wv.show().map_err(|e| format!("浮层显示失败：{e}"))?;
+            bring_overlay_front(&wv);
+            app2.emit_to("overlay", "overlay-state", payload)
+                .map_err(|e| format!("浮层数据发送失败：{e}"))?;
+            Ok(())
+        })();
+        let _ = tx.send(r);
+    })
+    .map_err(|e| format!("浮层显示调度失败：{e}"))?;
+    rx.recv().map_err(|_| "浮层显示无响应".to_string())?
+}
+
+#[tauri::command]
+fn overlay_hide(app: AppHandle) {
+    if let Some(wv) = app.get_webview("overlay") {
+        let _ = wv.hide();
+    }
+}
+
+#[tauri::command]
+fn overlay_resize(app: AppHandle, state: tauri::State<AppState>, height: f64) -> Result<(), String> {
+    let mut guard = state.overlay_rect.lock().unwrap();
+    let Some((x, y, w, _)) = *guard else { return Ok(()) };
+    *guard = Some((x, y, w, height));
+    drop(guard);
+    if let Some(wv) = app.get_webview("overlay") {
+        wv.set_size(Size::Logical(LogicalSize::new(w.max(1.0), height.max(1.0))))
+            .map_err(|e| format!("浮层高度调整失败：{e}"))?;
+        bring_overlay_front(&wv);
+    }
+    Ok(())
+}
+
+/// 浮层里的点击回传主界面（建议选中 / 书签打开）
+#[tauri::command]
+fn overlay_action(app: AppHandle, payload: serde_json::Value) -> Result<(), String> {
+    app.emit_to("main", "overlay-action", payload)
+        .map_err(|e| format!("浮层动作回传失败：{e}"))
 }
 
 /// 确保某标签的 WebView 存在，返回其 label；创建失败回退共用 "content"。
@@ -2357,6 +2478,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             read_bookmarks,
             webview_set_bounds,
+            overlay_show,
+            overlay_hide,
+            overlay_resize,
+            overlay_action,
             content_navigate,
             content_history,
             close_tab_webview,
