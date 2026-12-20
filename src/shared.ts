@@ -45,6 +45,7 @@ export type Settings = {
   musicEnabled: boolean
   autostart: boolean // 开机自启动（镜像 Windows 注册表 Run 项，注册表为准）
   autostartMinimized: boolean // 自启动时最小化（静默启动）
+  compatMode: boolean // 兼容模式（禁用 GPU）：默认开防视频页闪退，Rust 文件为准，重启生效
 }
 
 export const defaultSettings: Settings = {
@@ -80,6 +81,7 @@ export const defaultSettings: Settings = {
   musicEnabled: true,
   autostart: false,
   autostartMinimized: false,
+  compatMode: true,
 }
 
 const KEY = 'hunflow-settings'

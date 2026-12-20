@@ -111,7 +111,7 @@ export default function App() {
   const [histOpen, setHistOpen] = useState(() => localStorage.getItem('hunflow-hist-open') !== '0')
   const [histFilter, setHistFilter] = useState('')
   // WebView 池：打开过的标签保留各自页面，切换只切显隐不重导航。
-  // LRU 上限 4（视频页内存大，池太深易渲染进程崩溃），超出回收。
+  // LRU 上限 3（v1.0.2 由 4 降：视频页内存大，池太深易渲染进程崩溃），超出回收。
   const poolRef = useRef(new Map<string, number>())
   const [pooledIds, setPooledIds] = useState<string[]>([])
   // 渲染崩溃看门狗：导航后 15 秒没收到 load finished/title，
@@ -121,7 +121,7 @@ export default function App() {
   const touchPool = useCallback((id: string) => {
     const pool = poolRef.current
     pool.set(id, Date.now())
-    if (pool.size > 4) {
+    if (pool.size > 3) { // v1.0.2 池上限 4→3，视频页内存回收更积极
       const lru = [...pool.entries()].sort((a, b) => a[1] - b[1])[0]
       if (lru && lru[0] !== id) {
         pool.delete(lru[0])
@@ -1030,6 +1030,11 @@ export default function App() {
       reg(await listen('chrome-clear-cache-reload', () => { clearCache(true) }))
       reg(await listen<{ action: 'min' | 'max' | 'close' }>('chrome-win', (e) => winAction(e.payload.action)))
       reg(await listen('chrome-notif-close', () => setNotif(null)))
+      reg(await listen<{ label: string; kind: number; name: string }>('webview-crashed', (e) => {
+        // ProcessFailed 原生事件：Rust 已按进程类型自动恢复，这里只提示
+        setNotif({ title: '页面进程异常，已自动恢复', body: `${e.payload.name}（${e.payload.label}）。详情已写入设置→关于启动日志。` })
+        setTimeout(() => setNotif(null), 8000)
+      }))
       reg(await listen<{ kind: string; height: number; wide: boolean }>('chrome-size', (e) => {
         setHeights((prev) => (prev[e.payload.kind] === e.payload.height ? prev : { ...prev, [e.payload.kind]: e.payload.height }))
       }))
@@ -1531,6 +1536,28 @@ function SettingsPage(props: {
       setAutostartMsg(`设置开机自启动失败：${e}`)
     } finally { setAutostartBusy(false) }
   }
+  const [compatMsg, setCompatMsg] = useState('')
+  // 兼容模式以 Rust 文件为准（WebView 创建前读取），打开设置回读同步
+  useEffect(() => {
+    if (!inTauri || page !== '通用') return
+    let cancelled = false
+    invoke<boolean>('compat_mode_status')
+      .then((on) => { if (!cancelled) update({ compatMode: on }) })
+      .catch(() => {})
+    return () => { cancelled = true }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [page])
+  const setCompatMode = async (enabled: boolean) => {
+    update({ compatMode: enabled })
+    if (!inTauri) return
+    try {
+      const on = await invoke<boolean>('set_compat_mode', { enabled })
+      update({ compatMode: on })
+      setCompatMsg(on
+        ? '兼容模式已开启（禁用 GPU 加速），重启混流后生效。视频页更稳，画质略降。'
+        : '兼容模式已关闭（恢复 GPU 加速），重启混流后生效。若再闪退会自动重新开启。')
+    } catch (e) { setCompatMsg(`设置兼容模式失败：${e}`) }
+  }
   const [startupLog, setStartupLog] = useState('')
   const [logMsg, setLogMsg] = useState('')
   const pages = ['通用', '账号与同步', '展示', '外观', '通知', '隐私', '快捷键', '关于']
@@ -1571,6 +1598,10 @@ function SettingsPage(props: {
               <Switch on={s.autostartMinimized} onChange={(v) => { if (!autostartBusy) void setAutostart(s.autostart, v) }} />
             </Row>
             {autostartMsg && <p className="mono py-1 text-[12.5px] break-all" style={{ color: 'var(--muted)' }}>{autostartMsg}</p>}
+            <Row title="兼容模式（禁用 GPU）" desc="默认开启：抖音等视频页走软件解码，防 GPU 进程崩溃导致白屏闪退。关闭可恢复 GPU 加速（画质更好、更省电），但若再闪退会自动重新开启。切换后重启混流生效。">
+              <Switch on={s.compatMode} onChange={(v) => void setCompatMode(v)} />
+            </Row>
+            {compatMsg && <p className="mono py-1 text-[12.5px] break-all" style={{ color: 'var(--muted)' }}>{compatMsg}</p>}
           </Card>
         </>}
 

@@ -64,6 +64,181 @@ fn read_startup_log(app: AppHandle) -> String {
     let lines: Vec<&str> = text.lines().collect();
     lines[lines.len().saturating_sub(200)..].join("\n")
 }
+
+// ---------- v1.0.2 闪退深修：兼容模式 + ProcessFailed 原生事件 ----------
+// v1.0.1 只有前端 15 秒看门狗：渲染/GPU/浏览器进程真崩时事件根本
+// 没人接，浏览器进程一死全部 WebView 关闭、程序闪退无痕。本版：
+// 1) 每个 WebView（含主界面/浮层/内容池）注册 ICoreWebView2::
+//    ProcessFailed，按进程类型恢复：渲染退出重载该标签、GPU 退出
+//    落日志并自动开启兼容模式（下次启动生效）、浏览器退出自动
+//    重启程序（防循环上限）、无响应累计 3 次重载。
+// 2) 兼容模式默认开：--disable-gpu 等安全参数，抖音视频页先保
+//    稳定；设置→通用可关，关后重启生效。状态存 app 数据目录
+//    文件（WebView 创建前就要读，不能等前端 localStorage）。
+fn compat_mode_path(app: &AppHandle) -> PathBuf {
+    app.path().app_data_dir().map(|d| d.join("compat-mode.txt"))
+        .unwrap_or_else(|_| PathBuf::from("compat-mode.txt"))
+}
+fn compat_mode_enabled(app: &AppHandle) -> bool {
+    // 文件不存在 = 默认开（浩平真机已连续闪退，先保稳定）
+    match std::fs::read_to_string(compat_mode_path(app)) {
+        Ok(s) => s.trim() != "off",
+        Err(_) => true,
+    }
+}
+fn set_compat_mode_file(app: &AppHandle, enabled: bool) -> Result<(), String> {
+    let path = compat_mode_path(app);
+    if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
+    std::fs::write(&path, if enabled { "on" } else { "off" })
+        .map_err(|e| format!("写入兼容模式设置失败：{e}"))
+}
+#[tauri::command]
+fn compat_mode_status(app: AppHandle) -> bool { compat_mode_enabled(&app) }
+#[tauri::command]
+fn set_compat_mode(app: AppHandle, enabled: bool) -> Result<bool, String> {
+    set_compat_mode_file(&app, enabled)?;
+    log_line(&app, &format!("兼容模式（禁用 GPU）已{}，重启程序后生效", if enabled { "开启" } else { "关闭" }));
+    Ok(compat_mode_enabled(&app))
+}
+fn browser_args(app: &AppHandle) -> String {
+    let base = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion \
+                --autoplay-policy=no-user-gesture-required";
+    if compat_mode_enabled(app) {
+        // 安全模式：禁 GPU 加速/合成与 GPU 沙箱、渲染进程限 2，
+        // 视频页走软件解码保稳定（画质/功耗让位于不闪退）
+        format!("{base} --disable-gpu --disable-gpu-compositing --disable-gpu-sandbox --renderer-process-limit=2")
+    } else {
+        format!("{base} --renderer-process-limit=3")
+    }
+}
+/// ProcessFailed 恢复限流：同标签 60 秒最多自动重载 3 次，防崩溃循环刷屏
+fn crash_reload_allowed(label: &str) -> bool {
+    static HISTORY: Mutex<Option<HashMap<String, Vec<u64>>>> = Mutex::new(None);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let mut guard = HISTORY.lock().unwrap();
+    let map = guard.get_or_insert_with(HashMap::new);
+    let v = map.entry(label.to_string()).or_default();
+    v.retain(|t| now.saturating_sub(*t) < 60);
+    if v.len() >= 3 { return false; }
+    v.push(now);
+    true
+}
+fn handle_process_failed(app: &AppHandle, label: &str, kind: i32) {
+    // COREWEBVIEW2_PROCESS_FAILED_KIND 数值（WebView2 SDK 固定枚举）
+    let (name, action) = match kind {
+        1 => ("浏览器进程退出", "restart"),
+        2 => ("渲染进程退出", "reload"),
+        3 => ("渲染进程无响应", "unresponsive"),
+        4 => ("框架渲染进程退出", "reload"),
+        5 => ("实用工具进程退出", "log"),
+        6 => ("沙箱辅助进程退出", "log"),
+        7 => ("GPU 进程退出", "gpu"),
+        8 => ("PPAPI 插件进程退出", "log"),
+        9 => ("PPAPI 代理进程退出", "log"),
+        _ => ("未知进程失败", "log"),
+    };
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    log_line(app, &format!("崩溃日志：ProcessFailed 图层={label} 进程类型={name}(kind={kind}) 时间={ts}"));
+    let _ = app.emit_to("main", "webview-crashed",
+        serde_json::json!({ "label": label, "kind": kind, "name": name }));
+    match action {
+        "reload" => {
+            if crash_reload_allowed(label) {
+                if let Some(wv) = app.get_webview(label) {
+                    let _ = wv.eval("location.reload()");
+                    log_line(app, &format!("崩溃恢复：{label} {name}，已自动重载该页面"));
+                }
+            } else {
+                log_line(app, &format!("崩溃恢复：{label} 60 秒内已重载 3 次，停止自动重载防循环"));
+            }
+        }
+        "unresponsive" => {
+            // 无响应事件会每几秒重复触发，累计到限流阈值才重载一次
+            if !crash_reload_allowed(&format!("{label}-unresponsive")) {
+                if let Some(wv) = app.get_webview(label) {
+                    let _ = wv.eval("location.reload()");
+                    log_line(app, &format!("崩溃恢复：{label} 持续无响应，已自动重载"));
+                }
+            }
+        }
+        "gpu" => {
+            // GPU 进程 WebView2 一般自愈；同时自动开启兼容模式，
+            // 下次启动禁 GPU，避免同机驱动反复崩
+            if !compat_mode_enabled(app) {
+                let _ = set_compat_mode_file(app, true);
+                log_line(app, "崩溃恢复：GPU 进程退出，已自动开启兼容模式（禁用 GPU），重启程序后生效");
+            }
+        }
+        "restart" => {
+            // 浏览器进程退出后全部 WebView 已关闭，进程内无法恢复，
+            // 只能重启程序。防循环：120 秒内已自动重启过则不再重启。
+            let marker = app.path().app_data_dir()
+                .map(|d| d.join("last-crash-restart.txt"))
+                .unwrap_or_else(|_| PathBuf::from("last-crash-restart.txt"));
+            let now = ts / 1000;
+            let last: u64 = std::fs::read_to_string(&marker)
+                .ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+            let _ = set_compat_mode_file(app, true);
+            if now.saturating_sub(last as u128) < 120 {
+                log_line(app, "崩溃恢复：浏览器进程退出，但 120 秒内已自动重启过，停止重启防循环，请手动重开（兼容模式已开启）");
+                return;
+            }
+            let _ = std::fs::write(&marker, now.to_string());
+            log_line(app, "崩溃恢复：浏览器进程退出，兼容模式已开启，正在自动重启程序");
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::process::Command::new(exe).spawn();
+            }
+            app.exit(0);
+        }
+        _ => {}
+    }
+}
+/// 给一个 WebView 注册 ProcessFailed 原生事件（Windows）。
+/// webview2-com 0.39 与 wry 0.58 对齐；tauri 升 minor 时须同步核对。
+fn watch_process_failed(wv: &tauri::Webview) {
+    #[cfg(windows)]
+    {
+        let app = wv.app_handle().clone();
+        let label = wv.label().to_string();
+        let app_log = app.clone();
+        let label_log = label.clone();
+        let dispatched = wv.with_webview(move |platform| {
+            use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_PROCESS_FAILED_KIND;
+            use webview2_com::ProcessFailedEventHandler;
+            let core = match unsafe { platform.controller().CoreWebView2() } {
+                Ok(c) => c,
+                Err(e) => {
+                    log_line(&app_log, &format!("ProcessFailed 注册失败 {label_log}：取 CoreWebView2 失败 {e}"));
+                    return;
+                }
+            };
+            let mut token = 0i64;
+            let app_cb = app.clone();
+            let label_cb = label.clone();
+            let handler = ProcessFailedEventHandler::create(Box::new(move |_, args| {
+                if let Some(args) = args {
+                    let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+                    if unsafe { args.ProcessFailedKind(&mut kind) }.is_ok() {
+                        handle_process_failed(&app_cb, &label_cb, kind.0);
+                    }
+                }
+                Ok(())
+            }));
+            match unsafe { core.add_ProcessFailed(&handler, &mut token) } {
+                Ok(()) => log_line(&app_log, &format!("ProcessFailed 已注册：{label_log}")),
+                Err(e) => log_line(&app_log, &format!("ProcessFailed 注册失败 {label_log}：{e}")),
+            }
+        });
+        if let Err(e) = dispatched {
+            log_line(wv.app_handle(), &format!("ProcessFailed 注册派发失败 {}：{e}", wv.label()));
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = wv;
+}
+
 /// 图层看门狗重试：重载图层页面（JS 卡死/未就绪时恢复）。
 /// v0.2.4：只重载传入的缺失图层（kinds 为空/null 才全部重载，
 /// 用户点重试时用）。旧版一个图层慢就全部重载，已就绪图层被
@@ -201,8 +376,7 @@ fn webview_set_bounds(
             // 写文件本身就是响应慢来源之一。同图层 2 秒内只记一次，
             // 显隐变化必记；被抑制次数合并进下一条。
             {
-                use std::sync::atomic::{AtomicU64, Ordering};
-                static LAST_LOG_MS: Mutex<Option<HashMap<String, (u64, bool, u64)>>> = Mutex::new(None);
+                            static LAST_LOG_MS: Mutex<Option<HashMap<String, (u64, bool, u64)>>> = Mutex::new(None);
                 static SUPPRESSED: AtomicU64 = AtomicU64::new(0);
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -398,9 +572,7 @@ fn make_content_builder(
         // （CalculateNativeWinOcclusion 会让子 WebView 误判被遮挡
         // 不绘制首帧、呈白屏），限制渲染进程数防内存池膨胀，
         // 保留 wry 默认关闭的 msWebOOUI/msPdfOOUI/msSmartScreenProtection。
-        .additional_browser_args(
-            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion \
-             --renderer-process-limit=4 --autoplay-policy=no-user-gesture-required")
+        .additional_browser_args(&browser_args(handle))
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36 Edg/140.0.0.0")
         .on_navigation(move |url| match url.scheme() {
             "http" | "https" => {
@@ -484,6 +656,7 @@ async fn ensure_tab_webview(app: &AppHandle, tab_id: &str, container: &str) -> S
                 LogicalSize::new(800.0, 600.0),
             ) {
                 Ok(wv) => {
+                    watch_process_failed(&wv);
                     let _ = wv.hide();
                     true
                 }
@@ -2725,6 +2898,8 @@ pub fn run() {
             reload_chrome_layers,
             set_bookmark_pinned,
             fetch_favicon,
+            compat_mode_status,
+            set_compat_mode,
             autostart_status,
             set_autostart,
             soda::soda_cache_songs,
@@ -2734,6 +2909,12 @@ pub fn run() {
         ])
         .setup(|app| {
             let handle = app.handle().clone();
+            log_line(&handle, &format!(
+                "兼容模式（禁用 GPU）：{}（默认开，设置→通用可关，重启生效）",
+                if compat_mode_enabled(&handle) { "开" } else { "关" }));
+            if let Some(main_wv) = handle.get_webview("main") {
+                watch_process_failed(&main_wv);
+            }
             let Some(main) = handle.get_window("main") else {
                 return Ok(());
             };
@@ -2762,7 +2943,7 @@ pub fn run() {
                     LogicalPosition::new(246.0, 14.0),
                     LogicalSize::new(800.0, 600.0),
                 ) {
-                    Ok(wv) => { let _ = wv.hide(); }
+                    Ok(wv) => { watch_process_failed(&wv); let _ = wv.hide(); }
                     Err(e) => eprintln!("预创建程序内网页视图 {label} 失败：{e}"),
                 }
             }
@@ -2792,13 +2973,15 @@ pub fn run() {
                     kind,
                     WebviewUrl::App(format!("chrome.html#{kind}").into()),
                 )
-                .transparent(true);
+                .transparent(true)
+                .additional_browser_args(&browser_args(&handle));
                 match main.add_child(
                     builder,
                     LogicalPosition::new(x, y),
                     LogicalSize::new(w, h),
                 ) {
                     Ok(wv) => {
+                        watch_process_failed(&wv);
                         if !visible { let _ = wv.hide(); }
                         log_line(&handle, &format!("图层 {kind} 已创建 visible={visible}"));
                     }
