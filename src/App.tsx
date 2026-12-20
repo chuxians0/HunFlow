@@ -78,6 +78,9 @@ export default function App() {
   })
   const [activeId, setActiveId] = useState(() => tabs[0]?.id)
   const [bmOpen, setBmOpen] = useState(false)
+  // 用户点标签按钮取消固定后，即使新标签页也立即收起书签行，
+  // 让点击效果当场可见；鼠标离开顶部再回来才恢复临时滑出。
+  const [bmDismissed, setBmDismissed] = useState(false)
   const [bookmarks, setBookmarks] = useState<Bookmarks | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(() => new URLSearchParams(location.search).has('settings'))
   const [settingsPage, setSettingsPage] = useState(() => new URLSearchParams(location.search).get('settings') || '通用')
@@ -477,7 +480,7 @@ export default function App() {
     (settings.bookmarkPinned ||
       (!searchOpen && settings.bookmarkRows !== 'hidden' &&
         (settings.bookmarkMode === 'always' ||
-          (settings.bookmarkMode === 'auto' && (bmOpen || isBlank)))))
+          (settings.bookmarkMode === 'auto' && !bmDismissed && (bmOpen || isBlank)))))
 
   const topState: TopState = useMemo(() => ({
     settings,
@@ -660,7 +663,7 @@ export default function App() {
   })
 
   const dragWindow = async (e: React.MouseEvent) => {
-    if ((e.target as HTMLElement).closest('button, .tab-row, input')) return
+    if ((e.target as HTMLElement).closest('button, .tab-row, input, [data-no-drag]')) return
     if (inTauri) {
       const { getCurrentWindow } = await import('@tauri-apps/api/window')
       getCurrentWindow().startDragging().catch(() => {})
@@ -671,11 +674,12 @@ export default function App() {
     updateSettings: update,
     togglePin: (pinned: boolean) => {
       update({ bookmarkPinned: pinned })
-      if (pinned) keepBookmarks()
-      else hideBookmarksNow()
+      logBoot(`书签固定按钮：pinned=${pinned}`)
+      if (pinned) { setBmDismissed(false); keepBookmarks() }
+      else { setBmDismissed(true); hideBookmarksNow() }
     },
     openSettings: (page) => { setSettingsPage(page); setSettingsOpen(true) },
-    showBookmarks: () => { if (settings.bookmarkMode === 'auto' && !settings.bookmarkPinned && !isBlank) showBookmarksTemp() },
+    showBookmarks: () => { setBmDismissed(false); if (settings.bookmarkMode === 'auto' && !settings.bookmarkPinned && !isBlank) showBookmarksTemp() },
     keepBookmarks,
     hideBookmarks: () => {
       if (settings.bookmarkMode === 'auto' && !settings.bookmarkPinned && active?.url) hideBookmarksNow()
