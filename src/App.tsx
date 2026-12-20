@@ -1,23 +1,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  APP_VERSION, allSongs, containerOfEngine, emitTo, inTauri, invoke, loadAccountCache, loadMusic, loadSettings,
+  APP_VERSION, containerOfEngine, inTauri, invoke, loadAccountCache, loadSettings,
   tabContainer, tabWebviewLabel,
-  resolveQishuiShare, saveAccountCache, saveMusic, saveSettings,
+  saveAccountCache, saveSettings,
   emptyBrowserSync,
   type AccountProfile, type AccountState, type Bookmarks, type BrowserSyncState,
-  type ChromeState, type Container,
-  type MusicAction, type MusicState, type Settings, type Song, type Tab,
+  type Container, type Settings, type Tab, type TopState,
 } from './shared'
 import { Favicon, hostOf } from './Favicon'
 import { ContainerLogo } from './logos'
-import { BookmarkChrome, CornerChrome, SearchChrome, type ChromeCallbacks } from './chrome'
-import { MusicBar, PlaylistPanel } from './MusicWidget'
+import { BookmarkRow, TopBar, type TopCallbacks } from './TopBar'
 
-// v0.1.7 紧急修复：
-// - 歌单点不开：面板 blur 自动关闭在图层显隐时误触发，点开瞬间被关掉；
-//   去掉 blur 关闭，开关走 force 绕过边界缓存，失败弹提示不再没反应。
-// - Google/Microsoft 已登录但右上角未登录：接通账号资料自动获取。
-// - 同步标签页/历史记录是未接通半成品：禁用并标注，不再能拨动假装生效。
+// v1.1.0 瘦身版：删除音乐组件，取消全部 chrome 子 WebView 图层
+// （search/corner/bookmark/music/playlist），顶部工具栏/书签行/
+// 搜索建议/文件夹下拉/设置全在主界面 DOM，启动无图层等待、
+// 点击即响应。只剩单主窗口 + 内容 WebView（双容器 + 标签池上限 3）。
 
 const uid = () => Math.random().toString(36).slice(2, 9)
 // 任何后台请求不许无限转圈：超时就报错保留缓存，界面先可用
@@ -86,27 +83,29 @@ export default function App() {
   const [settingsPage, setSettingsPage] = useState(() => new URLSearchParams(location.search).get('settings') || '通用')
   const [notif, setNotif] = useState<null | { title: string; body: string }>(null)
   const [navError, setNavError] = useState<string | null>(null)
-  // 图层看门狗：3 秒未就绪自动重试，8 秒仍失败主界面报错给重试按钮
-  const readyKinds = useRef(new Set<string>())
   const [layoutTick, setLayoutTick] = useState(0)
-  const [layerError, setLayerError] = useState<string | null>(
-    () => new URLSearchParams(location.search).has('seed-layer-fail') ? '顶部/底部图层加载失败（种子演示）。' : null)
   const bootAt = useRef(Date.now())
   const logBoot = useCallback((msg: string) => {
     if (inTauri) invoke('log_event', { msg: `+${Date.now() - bootAt.current}ms ${msg}` }).catch(() => {})
   }, [])
+  // 书签自动隐藏：悬停顶部滑出，离开限时收回（固定/始终显示不受影响）
+  const bmTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const showBookmarksTemp = useCallback(() => {
+    if (bmTimer.current) clearTimeout(bmTimer.current)
+    setBmOpen(true)
+    bmTimer.current = setTimeout(() => setBmOpen(false), 2600)
+  }, [])
+  const keepBookmarks = useCallback(() => {
+    if (bmTimer.current) clearTimeout(bmTimer.current)
+    setBmOpen(true)
+  }, [])
+  const hideBookmarksNow = useCallback(() => {
+    if (bmTimer.current) clearTimeout(bmTimer.current)
+    setBmOpen(false)
+  }, [])
   const [stage, setStage] = useState({ x: 246, y: 14, w: 800, h: 600 })
-  const [heights, setHeights] = useState<Record<string, number>>({ search: 42, bookmark: 42, corner: 42 })
-  const [rootSize, setRootSize] = useState({ w: 1440, h: 900 })
+  const [searchOpen, setSearchOpen] = useState(false)
   const [sidebarHover, setSidebarHover] = useState(false)
-  const [music, setMusic] = useState<MusicState>(() => {
-    const m = loadMusic()
-    const q = new URLSearchParams(location.search)
-    if (q.has('music-playing')) { m.started = true; m.playing = true }
-    return m
-  })
-  const [playlistOpen, setPlaylistOpen] = useState(
-    () => new URLSearchParams(location.search).has('music-playlist'))
   const [pageLoading, setPageLoading] = useState(false)
   const [histOpen, setHistOpen] = useState(() => localStorage.getItem('hunflow-hist-open') !== '0')
   const [histFilter, setHistFilter] = useState('')
@@ -188,7 +187,7 @@ export default function App() {
     if (!inTauri) {
       setCacheBytes(0)
       setCacheBanner(false)
-      setNavError('已清理缓存，释放 1.24 GB（网页预览种子数据）。登录状态、书签、歌单、设置未动。')
+      setNavError('已清理缓存，释放 1.24 GB（网页预览种子数据）。登录状态、书签、设置未动。')
       setTimeout(() => setNavError(null), 6000)
       return
     }
@@ -196,7 +195,7 @@ export default function App() {
       const r = await invoke<{ freedBytes: number; remainingBytes: number; skipped: number }>('clear_cache')
       setCacheBytes(r.remainingBytes)
       setCacheBanner(false)
-      setNavError(`已清理缓存，释放 ${fmtBytes(r.freedBytes)}${r.skipped ? `，${r.skipped} 个占用文件跳过` : ''}。登录状态、书签、歌单、设置未动。`)
+      setNavError(`已清理缓存，释放 ${fmtBytes(r.freedBytes)}${r.skipped ? `，${r.skipped} 个占用文件跳过` : ''}。登录状态、书签、设置未动。`)
       setTimeout(() => setNavError(null), 6000)
       if (reloadPage) { setPageLoading(true); invoke('content_history', { tabId: activeIdRef.current, action: 'reload', container: tabContainer(tabsRef.current.find((t) => t.id === activeIdRef.current) || blankTab()) }).catch(() => {}) }
     } catch (e) {
@@ -239,46 +238,6 @@ export default function App() {
   }, [syncKey])
   // 浏览器同步延后 3 秒：图层先就绪，后台扫描不抢启动
   useEffect(() => { const t = setTimeout(fetchBrowserSync, 3000); return () => clearTimeout(t) }, [fetchBrowserSync])
-  const musicRef = useRef(music)
-  musicRef.current = music
-  // 书签自动隐藏：悬停顶部滑出，离开顶部区域限时收回。
-  // 旧版只靠书签条 mouseLeave 收回，鼠标从顶部移到侧栏/网页时
-  // 书签条收不到 leave，bmOpen 卡住常驻遮挡网页——这是根因。
-  const bmTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const showBookmarksTemp = useCallback(() => {
-    if (bmTimer.current) clearTimeout(bmTimer.current)
-    setBmOpen(true)
-    bmTimer.current = setTimeout(() => setBmOpen(false), 2600)
-  }, [])
-  const keepBookmarks = useCallback(() => {
-    if (bmTimer.current) clearTimeout(bmTimer.current)
-    setBmOpen(true)
-  }, [])
-  const hideBookmarksNow = useCallback(() => {
-    if (bmTimer.current) clearTimeout(bmTimer.current)
-    setBmOpen(false)
-  }, [])
-  const rootSizeRef = useRef(rootSize)
-  rootSizeRef.current = rootSize
-  const togglePlaylist = useCallback(() => {
-    setPlaylistOpen((open) => {
-      const next = !open
-      if (inTauri) {
-        // 点击必有反馈：force 绕过边界缓存直接显隐，失败弹提示并回滚状态
-        const { w, h } = rootSizeRef.current
-        invoke('webview_set_bounds', {
-          label: 'playlist', x: 0, y: h - 40 - 460,
-          width: 428, height: 460, visible: next, force: true,
-        }).catch((e) => {
-          setPlaylistOpen(open)
-          setNavError(`歌单${next ? '打开' : '关闭'}失败：${e}`)
-          setTimeout(() => setNavError(null), 6000)
-        })
-        void w
-      }
-      return next
-    })
-  }, [])
   const rootRef = useRef<HTMLDivElement>(null)
   const stageRef = useRef<HTMLDivElement>(null)
   const active = tabs.find((t) => t.id === activeId) || tabs[0]
@@ -293,7 +252,6 @@ export default function App() {
   }, [])
 
   useEffect(() => { localStorage.setItem('hunflow-tabs', JSON.stringify(tabs)) }, [tabs])
-  useEffect(() => { saveMusic(music) }, [music])
 
   useEffect(() => {
     if (!inTauri) {
@@ -443,8 +401,7 @@ export default function App() {
     }
   }, [navigate, openExisting])
 
-  // 登录/音乐页只开一个标签：已有同页标签就切换过去，不重复开
-  // （修多次点登录开出一排重复汽水标签）。
+  // 登录页只开一个标签：已有同页标签就切换过去，不重复开。
   const uniqueKey = (url: string) => {
     try {
       const u = new URL(url)
@@ -483,215 +440,6 @@ export default function App() {
     }
   }, [navigate, touchPool])
 
-  // 音乐动作：主界面持有状态，状态栏/歌单图层发动作过来。
-  // 导入歌曲播放前确保音频流新鲜（签名会过期，按分享链接重解析）。
-  const ensureAudio = useCallback(async (song: Song): Promise<Song> => {
-    if (song.demo) return song
-    if (song.neteaseId) {
-      if (song.audioUrl && song.resolvedAt && Date.now() - song.resolvedAt < 20 * 60 * 1000) return song
-      const fresh = await invoke<{ audioUrl: string | null; lyrics: Song['lyrics'] }>(
-        'netease_song', { id: song.neteaseId })
-      if (!fresh.audioUrl) throw new Error('netease-unplayable')
-      const merged = { ...song, audioUrl: fresh.audioUrl, lyrics: fresh.lyrics, resolvedAt: Date.now() }
-      setMusic((m) => ({
-        ...m,
-        neteaseSongs: m.neteaseSongs.map((x) => (x.id === song.id ? merged : x)),
-      }))
-      return merged
-    }
-    if (!song.shareUrl) return song
-    // 汽水签名流过期快且直连易被防盗链拦：每次播放前重新解析，
-    // Rust 带 Referer 下载到本地文件，asset 协议播本地文件
-    const fresh = await resolveQishuiShare(song.shareUrl)
-    if (inTauri) {
-      const path = await invoke<string>('fetch_qishui_audio', { shareUrl: song.shareUrl })
-      const { convertFileSrc } = await import('@tauri-apps/api/core')
-      fresh.audioUrl = convertFileSrc(path)
-    }
-    setMusic((m) => ({
-      ...m,
-      imported: m.imported.map((x) => (x.id === song.id ? { ...x, ...fresh, id: x.id } : x)),
-    }))
-    return { ...song, ...fresh, id: song.id }
-  }, [])
-
-  type NeteaseSyncResult = {
-    loggedIn: boolean; nickname: string
-    playlists: MusicState['neteasePlaylists']
-    playlistId: number; songs: Song[]; likedIds?: number[]
-  }
-  const syncNetease = useCallback(async (playlistId?: number) => {
-    if (!inTauri) return
-    setMusic((m) => ({ ...m, neteaseSyncing: true, neteaseError: null }))
-    try {
-      const r = await invokeTimeout<NeteaseSyncResult>('netease_sync', {
-        playlistId: playlistId ?? (musicRef.current.neteasePlaylistId || null),
-      }, 15000)
-      setMusic((m) => ({
-        ...m,
-        neteaseSyncing: false,
-        neteaseLoggedIn: r.loggedIn,
-        neteaseNickname: r.nickname,
-        neteasePlaylists: r.playlists,
-        neteasePlaylistId: r.playlistId,
-        neteaseSongs: r.songs,
-        // 喜欢歌单的歌红心点亮（替换网易云部分，保留汽水红心）
-        liked: [...m.liked.filter((x) => !x.startsWith('netease-')),
-          ...(r.likedIds || []).map((id) => `netease-${id}`)],
-        neteaseError: r.loggedIn ? null : '还没检测到网易云登录，在程序里登录网易云后会自动同步。',
-      }))
-    } catch (e) {
-      setMusic((m) => ({
-        ...m, neteaseSyncing: false,
-        neteaseError: `网易云同步失败：${e}。歌单保留上次同步结果，不用示例冒充。`,
-      }))
-    }
-  }, [])
-  // 启动自动检测登录并同步；之后在程序内打开网易云页也触发
-  // 音乐默认不开启，网易云同步延后后台跑，面板打开先显示上次歌单
-  useEffect(() => { const t = setTimeout(() => syncNetease(), 9000); return () => clearTimeout(t) }, [syncNetease])
-
-  // 本机汽水音乐桌面端：读 LunaCache 缓存歌曲 + SMTC 正在播放。
-  // 方法参考岛仔 Daozai（MIT）：汽水无公开歌单接口，靠桌面端缓存与
-  // 系统媒体会话。缓存是播过的歌，不是账号歌单/喜欢，如实标注。
-  const syncSoda = useCallback(async () => {
-    if (!inTauri) return
-    setMusic((m) => ({ ...m, sodaSyncing: true }))
-    try {
-      const r = await invokeTimeout<{ songs: Song[]; note: string }>('soda_cache_songs', {}, 15000)
-      setMusic((m) => ({ ...m, sodaSyncing: false, sodaSongs: r.songs, sodaNote: r.note }))
-    } catch (e) {
-      setMusic((m) => ({ ...m, sodaSyncing: false, sodaNote: `读取本机汽水缓存失败：${e}` }))
-    }
-  }, [])
-  const pollSodaNow = useCallback(async () => {
-    if (!inTauri) return
-    try {
-      const now = await invokeTimeout<MusicState['sodaNow']>('soda_now_playing', {}, 8000)
-      setMusic((m) => (JSON.stringify(m.sodaNow) === JSON.stringify(now) ? m : { ...m, sodaNow: now }))
-    } catch { /* 轮询失败静默，下轮重试 */ }
-  }, [])
-  // 切到汽水页才轮询正在播放（2 秒一次），不抢启动与标签切换
-  useEffect(() => {
-    if (music.source !== 'qishui') return
-    void pollSodaNow()
-    const t = setInterval(pollSodaNow, 2000)
-    return () => clearInterval(t)
-  }, [music.source, pollSodaNow])
-
-  const musicAct = useCallback(async (a: MusicAction) => {
-    const m = musicRef.current
-    const songs = allSongs(m)
-    const playSong = async (song: Song | undefined) => {
-      if (!song) return
-      if (song.sodaCache) {
-        // 缓存歌没有音频流，播放靠汽水客户端；正在播这首就切播放/暂停
-        const now = musicRef.current.sodaNow
-        if (now && now.title === song.title) {
-          await invoke('soda_control', { action: 'toggle' }).catch((e) =>
-            setMusic((prev) => ({ ...prev, notice: String(e) })))
-          void pollSodaNow()
-        } else {
-          setMusic((prev) => ({
-            ...prev, started: true, currentId: song.id, playing: false,
-            notice: '这是本机汽水缓存里的歌，要在汽水音乐电脑版里点播，混流会同步歌名和歌词。',
-          }))
-        }
-        return
-      }
-      setMusic((prev) => ({ ...prev, started: true, playing: false, currentId: song.id, notice: null }))
-      try {
-        await ensureAudio(song)
-        setMusic((prev) => (prev.currentId === song.id ? { ...prev, playing: true } : prev))
-      } catch (e) {
-        setMusic((prev) => ({
-          ...prev, playing: false,
-          notice: String(e).includes('netease-unplayable')
-            ? '这首歌在网易云受版权/会员限制，拿不到播放地址，换一首试试。'
-            : '这首歌播放失败，点播放重试；还不行就打开分享页听。',
-        }))
-      }
-    }
-    switch (a.type) {
-      case 'play':
-        await playSong(a.id ? songs.find((x) => x.id === a.id) : songs.find((x) => x.id === m.currentId) || songs[0])
-        break
-      case 'toggle':
-        if (!m.started) await playSong(songs.find((x) => x.id === m.currentId) || songs[0])
-        else if (m.playing) setMusic((prev) => ({ ...prev, playing: false }))
-        else await playSong(songs.find((x) => x.id === m.currentId) || songs[0])
-        break
-      case 'next': case 'prev': {
-        const i = Math.max(0, songs.findIndex((x) => x.id === m.currentId))
-        const n = songs[(i + (a.type === 'next' ? 1 : songs.length - 1)) % songs.length]
-        await playSong(n)
-        break
-      }
-      case 'ended':
-        if (m.autoplay) {
-          const i = Math.max(0, songs.findIndex((x) => x.id === m.currentId))
-          await playSong(songs[(i + 1) % songs.length])
-        } else setMusic((prev) => ({ ...prev, playing: false }))
-        break
-      case 'like': {
-        const wasLiked = musicRef.current.liked.includes(a.id)
-        setMusic((prev) => ({
-          ...prev,
-          liked: wasLiked ? prev.liked.filter((x) => x !== a.id) : [...prev.liked, a.id],
-        }))
-        const target = songs.find((x) => x.id === a.id)
-        if (inTauri && target?.neteaseId) {
-          invoke('netease_like', { id: target.neteaseId, like: !wasLiked }).catch((e) => {
-            // 失败回滚并提示
-            setMusic((prev) => ({
-              ...prev,
-              liked: wasLiked ? [...prev.liked, a.id] : prev.liked.filter((x) => x !== a.id),
-              notice: `红心同步网易云失败：${e}`,
-            }))
-          })
-        }
-        break
-      }
-      case 'source':
-        setMusic((prev) => ({ ...prev, source: a.source }))
-        if (a.source === 'netease') void syncNetease() // 先开界面，后台同步带「同步中」提示
-        else void syncSoda()
-        break
-      case 'sodaSync': await syncSoda(); void pollSodaNow(); break
-      case 'sodaControl':
-        await invoke('soda_control', { action: a.action }).catch((e) =>
-          setMusic((prev) => ({ ...prev, notice: String(e) })))
-        void pollSodaNow()
-        break
-      case 'sodaLaunch':
-        await invoke('soda_launch').catch((e) =>
-          setMusic((prev) => ({ ...prev, sodaNote: String(e) })))
-        break
-      case 'autoplay': setMusic((prev) => ({ ...prev, autoplay: a.value })); break
-      case 'import':
-        setMusic((prev) => ({
-          ...prev,
-          imported: [a.song, ...prev.imported.filter((x) => x.id !== a.song.id)],
-          currentId: prev.started ? prev.currentId : a.song.id,
-        }))
-        break
-      case 'remove':
-        setMusic((prev) => ({
-          ...prev,
-          imported: prev.imported.filter((x) => x.id !== a.id),
-          liked: prev.liked.filter((x) => x !== a.id),
-        }))
-        break
-      case 'removeDemo': setMusic((prev) => ({ ...prev, demoRemoved: true })); break
-      case 'notice': setMusic((prev) => ({ ...prev, notice: a.notice, playing: a.notice ? false : prev.playing })); break
-      case 'neteaseSync': await syncNetease(); break
-      case 'neteaseSelect':
-        setMusic((prev) => ({ ...prev, neteasePlaylistId: a.playlistId }))
-        await syncNetease(a.playlistId)
-        break
-    }
-  }, [ensureAudio, syncNetease, syncSoda, pollSodaNow])
-
   const closeTab = (id: string) => {
     // 点 × 立即关闭；关的是当前标签则切到相邻标签（优先右边，没有选左边）
     const ts = tabsRef.current
@@ -724,73 +472,34 @@ export default function App() {
     else w.close()
   }, [])
 
-  // 搜索建议下拉打开时藏起书签带，避免两层浮层互相遮挡
-  // 固定时强制常显：不受搜索下拉高度/自动隐藏/rows 设置覆盖
+  // 搜索建议展开时藏起书签行，避免顶部区域叠太高；固定时强制常显
   const bookmarkVisible = !settingsOpen &&
     (settings.bookmarkPinned ||
-      (heights.search <= 42 && settings.bookmarkRows !== 'hidden' &&
+      (!searchOpen && settings.bookmarkRows !== 'hidden' &&
         (settings.bookmarkMode === 'always' ||
           (settings.bookmarkMode === 'auto' && (bmOpen || isBlank)))))
 
-  const chromeState: ChromeState = useMemo(() => ({
+  const topState: TopState = useMemo(() => ({
     settings,
     bookmarks,
     activeUrl: active?.url || '',
     recent: tabs,
     notif,
-    music,
-    playlistOpen,
     account,
-    // 广播瘦身：历史只发最近 80 条给浮层，减小每次切换的序列化开销
+    // 历史只留最近 80 条给搜索建议，减小渲染开销
     browserSync: { ...browserSync, history: browserSync.history.slice(0, 80) },
     pageLoading,
-  }), [settings, bookmarks, active?.url, tabs, notif, music, playlistOpen, account, browserSync, pageLoading])
+  }), [settings, bookmarks, active?.url, tabs, notif, account, browserSync, pageLoading])
 
-  // 广播共享状态给浮层图层（v1.0.0 性能：分层瘦身 + 逐层去重）。
-  // 旧版每次状态变化把含歌单/历史的全量状态序列化发给五个图层，
-  // 音乐进度每 0.5 秒变化就全量广播，标签切换也跟着卡。
-  // 现：search/bookmark/corner 只收瘦身状态（无歌单全量），
-  // music/playlist 收全量；逐层 JSON 去重，内容没变不发。
-  const lastBroadcast = useRef<Record<string, string>>({})
-  const broadcast = useCallback((force = false) => {
-    if (!inTauri) return
-    const slim: ChromeState = {
-      ...chromeState,
-      music: { ...chromeState.music, imported: [], neteasePlaylists: [], neteaseSongs: [], sodaSongs: [] },
-      browserSync: { ...chromeState.browserSync, history: chromeState.browserSync.history.slice(0, 30) },
-    }
-    for (const label of ['search', 'bookmark', 'corner', 'music', 'playlist'] as const) {
-      if (label === 'playlist' && !chromeState.playlistOpen && !force) continue
-      const payload = label === 'music' || label === 'playlist' ? chromeState : slim
-      const json = JSON.stringify(payload)
-      if (!force && lastBroadcast.current[label] === json) continue
-      lastBroadcast.current[label] = json
-      emitTo(label, 'chrome-state', payload)
-    }
-  }, [chromeState])
-  useEffect(() => { broadcast() }, [broadcast])
-
-  // 关闭音乐组件：收歌单、停播放，底部不留空（footer 不占高）
-  useEffect(() => {
-    if (!settings.musicEnabled) {
-      setPlaylistOpen(false)
-      setMusic((m) => (m.playing ? { ...m, playing: false } : m))
-    }
-  }, [settings.musicEnabled])
-
-  // 浮层图层布局：白色面板大小永不变，浮层矩形紧贴组件本身。
+  // 内容 WebView 布局：只同步内容层（双容器回退 + 标签池），
+  // 精确贴合主面板 stage 矩形。顶部栏/书签/建议在 DOM 文档流内
+  // 增高时 stage 自动变矮，这里按新矩形把网页推下去。
   // 边界变化才调用 Rust，静止零调用。
   const lastLayout = useRef('')
   const lastBoundsAt = useRef(0)
   const boundsTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   useEffect(() => {
     if (!inTauri) return
-    // 右上角图层宽度随窗口按钮位置/样式变：右侧时按钮+固定+账号
-    // 总宽超过旧 300px，按钮会被挤出图层裁掉（真机右侧不显示根因）
-    const cornerW = settings.winBtnPos === 'right'
-      ? (settings.winBtnStyle === 'windows' ? 470 : 380)
-      : 300
-    const searchW = Math.min(888, Math.max(420, rootSize.w - cornerW - 180))
     const rects: Record<string, { x: number; y: number; width: number; height: number; visible: boolean }> = {
       // 双容器共用回退视图各一个，活动标签在池里时都隐藏
       content: {
@@ -810,37 +519,11 @@ export default function App() {
           visible: !settingsOpen && active?.id === id,
         }]]
       })),
-      search: {
-        x: Math.round((rootSize.w - searchW) / 2), y: 0,
-        width: searchW, height: heights.search, visible: true,
-      },
-      bookmark: {
-        x: stage.x, y: stage.y,
-        width: stage.w, height: heights.bookmark, visible: bookmarkVisible,
-      },
-      corner: {
-        x: rootSize.w - cornerW - 8, y: 0,
-        width: cornerW, height: heights.corner, visible: true,
-      },
-      // 音乐状态栏高度恒定 40，永不缩放
-      music: {
-        x: 0, y: rootSize.h - 40,
-        width: rootSize.w, height: 40,
-        visible: settings.musicEnabled,
-      },
-      // 歌单独立固定尺寸图层：开关只切 visible，位置/尺寸永不变，
-      // 不产生中间帧（修点歌单闪一下）
-      playlist: {
-        x: 0, y: rootSize.h - 40 - 460,
-        width: 428, height: 460,
-        visible: settings.musicEnabled && playlistOpen,
-      },
     }
     const json = JSON.stringify(rects)
     if (json === lastLayout.current) return
-    // bounds 节流：侧栏展开/收起动画时 stage 每帧变化，旧版每帧对
-    // 四个图层发 bounds + Rust 写日志，是响应慢来源之一。合并到
-    // 最多每 50ms 一批，尾随保证动画结束的最终矩形一定应用。
+    // bounds 节流：侧栏/书签行动画时 stage 每帧变化，合并到最多
+    // 每 50ms 一批，尾随保证最终矩形一定应用。
     const nowMs = performance.now()
     if (nowMs - lastBoundsAt.current < 50) {
       if (boundsTimer.current) clearTimeout(boundsTimer.current)
@@ -851,70 +534,23 @@ export default function App() {
     const prev = lastLayout.current ? JSON.parse(lastLayout.current) : {}
     lastLayout.current = json
     for (const [label, r] of Object.entries(rects)) {
-      // 只同步变化的图层，切换标签不重复调用全部 bounds
       if (JSON.stringify(prev[label]) === JSON.stringify(r)) continue
       const apply = (attempt: number) => {
-        invoke('webview_set_bounds', { label, ...r, force: attempt > 0 }).catch((e) => {
-          // v0.2.2：bounds 失败不许静默吞掉。池视图创建是异步的，
-          // 赶在创建前发的 bounds 会失败；短间隔 force 重试到贴合为止
-          // （矩形已变化则放弃旧矩形，由新一轮布局负责）。
+        invoke('webview_set_bounds', { label, ...r, force: attempt > 0 }).catch(() => {
+          // 池视图创建是异步的，赶在创建前发的 bounds 会失败；
+          // 短间隔 force 重试到贴合为止（矩形已变化则放弃旧矩形）。
           const cur = lastLayout.current ? JSON.parse(lastLayout.current) : {}
           if (attempt < 4 && JSON.stringify(cur[label]) === JSON.stringify(r)) {
             setTimeout(() => apply(attempt + 1), 250)
-            return
-          }
-          if (label === 'playlist' && r.visible) {
-            setNavError(`歌单打开失败：${e}`)
-            setTimeout(() => setNavError(null), 6000)
           }
         })
       }
       apply(0)
     }
-  }, [stage, heights, rootSize, settingsOpen, active?.url, active?.id, pooledIds, bookmarkVisible, settings.musicEnabled, playlistOpen, settings.winBtnPos, settings.winBtnStyle, layoutTick])
+  }, [stage, settingsOpen, active?.url, active?.id, pooledIds, layoutTick])
 
-  // 图层看门狗（v0.2.4 优化）：真机日志显示图层 3-8 秒轮流未就绪，
-  // 旧版 3 秒就把全部图层重载，已就绪的也被打回重来、互相拖慢，
-  // music 甚至等到用户点重试才就绪。根因叠加：图层 chrome-ready
-  // 只发一次，主界面监听注册是异步的，赶在注册前发的就绪事件丢失，
-  // 图层其实已显示却被判未就绪。
-  // 新策略：① 主界面周期向图层索取就绪（chrome-ready-request），
-  // 图层收到重报，就绪判定以收到回报为准、不靠一次性事件；
-  // ② 4 秒未就绪只强制重定位+索取回报，不重载（图层已创建且
-  // 可见时重载只会拖慢）；③ 10 秒仍未就绪才只重载缺失的那几个；
-  // ④ 20 秒仍缺失才报错给重试。图层 setup 已按默认布局显示，
-  // 就绪回报慢不等于界面空白，不再 8 秒就弹红横幅吓人。
-  useEffect(() => {
-    if (!inTauri) return
-    logBoot('主界面挂载，等待图层就绪')
-    const need = settings.musicEnabled ? ['search', 'corner', 'music'] : ['search', 'corner']
-    const missing = () => need.filter((k) => !readyKinds.current.has(k))
-    const askReady = () => { for (const k of need) emitTo(k, 'chrome-ready-request', {}) }
-    askReady()
-    const askTimer = setInterval(() => { if (missing().length) askReady() }, 2000)
-    const t1 = setTimeout(() => {
-      const m = missing()
-      logBoot(m.length ? `4秒检查：图层未回报就绪 ${m.join(',')}（只重定位不重载）` : '4秒检查：图层全部就绪')
-      if (m.length) { lastLayout.current = ''; setLayoutTick((t) => t + 1); askReady(); broadcast(true) }
-    }, 4000)
-    const t2 = setTimeout(() => {
-      const m = missing()
-      if (m.length) {
-        logBoot(`10秒检查：图层仍未就绪 ${m.join(',')}，只重载缺失图层`)
-        invoke('reload_chrome_layers', { kinds: m }).catch(() => {})
-      }
-    }, 10000)
-    const t3 = setTimeout(() => {
-      const m = missing()
-      if (m.length) {
-        logBoot(`20秒检查：图层仍未就绪 ${m.join(',')}`)
-        setLayerError(`顶部/底部图层加载失败（${m.join('、')}），点重试恢复；详情在设置→关于的启动日志。`)
-      }
-    }, 20000)
-    const stopAsk = setTimeout(() => clearInterval(askTimer), 30000)
-    return () => { clearInterval(askTimer); clearTimeout(t1); clearTimeout(t2); clearTimeout(t3); clearTimeout(stopAsk) }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  // 启动即出界面：顶部栏 DOM 直出，无图层就绪等待、无红横幅
+  useEffect(() => { logBoot('主界面挂载，顶部栏 DOM 直出，无图层等待') }, [logBoot])
 
   // 舞台尺寸跟踪
   useEffect(() => {
@@ -927,23 +563,14 @@ export default function App() {
         return JSON.stringify(prev) === JSON.stringify(next) ? prev : next
       })
     }
-    const measureRoot = () => {
-      const r = rootRef.current?.getBoundingClientRect()
-      if (r) setRootSize((prev) => {
-        const next = { w: Math.round(r.width), h: Math.round(r.height) }
-        return prev.w === next.w && prev.h === next.h ? prev : next
-      })
-    }
     measure()
-    measureRoot()
-    const ro = new ResizeObserver(() => { measure(); measureRoot() })
+    const ro = new ResizeObserver(measure)
     ro.observe(el)
-    if (rootRef.current) ro.observe(rootRef.current)
     window.addEventListener('resize', measure)
     return () => { ro.disconnect(); window.removeEventListener('resize', measure) }
   }, [settingsOpen])
 
-  // 浮层图层 / 网页层事件
+  // 内容 WebView 事件
   useEffect(() => {
     if (!inTauri) return
     // 监听注册是异步的：effect 频繁重跑时，旧 cleanup 可能在 listen()
@@ -958,10 +585,6 @@ export default function App() {
       reg(await listen<{ url: string; label?: string }>('content-url', (e) => {
         const tid = tabIdFromLabel(e.payload.label) || activeIdRef.current
         setTabs((ts) => ts.map((t) => (t.id === tid ? { ...t, url: e.payload.url } : t)))
-        if (/music\.163\.com/.test(e.payload.url)) {
-          // 登录后回到网易云页，自动同步真实歌单
-          setTimeout(() => syncNetease(), 1500)
-        }
         if (/google\.com|microsoftonline\.com|microsoft\.com|live\.com/.test(e.payload.url)) {
           // 登录后自动获取头像和名字，右上角不再显示未登录
           setTimeout(() => fetchAccount(), 1500)
@@ -985,62 +608,18 @@ export default function App() {
       reg(await listen<{ url: string; title?: string; container?: Container }>('open-url', (e) => {
         // 页面内新窗口继承来源标签容器，不串容器；登录类弹窗只开一个
         const cont = e.payload.container
-        if (/accounts\.google\.com|login\.microsoftonline\.com|music\.163\.com|music\.douyin\.com/.test(e.payload.url)) {
+        if (/accounts\.google\.com|login\.microsoftonline\.com/.test(e.payload.url)) {
           openUnique(e.payload.url, e.payload.title, cont)
         } else openInNewTab(e.payload.url, e.payload.title, cont)
       }))
-      reg(await listen<{ kind?: string }>('chrome-ready', (e) => {
-        if (e.payload?.kind) {
-          const first = !readyKinds.current.has(e.payload.kind)
-          readyKinds.current.add(e.payload.kind)
-          if (first) logBoot(`图层 ${e.payload.kind} 就绪`)
-          const need = settingsRef.current.musicEnabled ? ['search', 'corner', 'music'] : ['search', 'corner']
-          if (need.every((k) => readyKinds.current.has(k))) setLayerError(null)
-        }
-        broadcast(true)
-      }))
-      reg(await listen<{ url: string; title?: string; container?: Container }>('chrome-open', (e) => openSmart(e.payload.url, e.payload.title, e.payload.container)))
-      reg(await listen<{ url: string; title?: string; container?: Container }>('chrome-open-new', (e) => openUnique(e.payload.url, e.payload.title, e.payload.container)))
-      reg(await listen<MusicAction>('chrome-music', (e) => { musicAct(e.payload) }))
-      reg(await listen('chrome-playlist-toggle', () => togglePlaylist()))
-      reg(await listen('chrome-playlist-close', () => setPlaylistOpen(false)))
-      reg(await listen<Partial<Settings>>('chrome-settings-patch', (e) => update(e.payload)))
-      reg(await listen<{ pinned?: boolean }>('chrome-toggle-pin', (e) => {
-        // 目标状态幂等设置：重复事件不会来回翻转抵消（点击没用根因之一）
-        const pinned = typeof e.payload?.pinned === 'boolean' ? e.payload.pinned : !settingsRef.current.bookmarkPinned
-        logBoot(`书签固定按钮：pinned=${pinned}`)
-        update({ bookmarkPinned: pinned })
-        if (pinned) keepBookmarks()
-        else hideBookmarksNow()
-      }))
-      reg(await listen<{ page: string }>('chrome-open-settings', (e) => {
-        setSettingsPage(e.payload.page)
-        setSettingsOpen(true)
-      }))
-      reg(await listen('chrome-bookmark-show', () => {
-        if (settings.bookmarkMode === 'auto' && !settings.bookmarkPinned) showBookmarksTemp()
-      }))
-      reg(await listen('chrome-bookmark-keep', () => keepBookmarks()))
-      reg(await listen('chrome-bookmark-hide', () => {
-        if (settings.bookmarkMode === 'auto' && !settings.bookmarkPinned && active?.url) hideBookmarksNow()
-      }))
-      reg(await listen<{ action: string }>('chrome-history', (e) => {
-        invoke('content_history', { tabId: activeIdRef.current, action: e.payload.action, container: tabContainer(tabsRef.current.find((t) => t.id === activeIdRef.current) || blankTab()) }).catch(() => {})
-      }))
-      reg(await listen('chrome-clear-cache-reload', () => { clearCache(true) }))
-      reg(await listen<{ action: 'min' | 'max' | 'close' }>('chrome-win', (e) => winAction(e.payload.action)))
-      reg(await listen('chrome-notif-close', () => setNotif(null)))
       reg(await listen<{ label: string; kind: number; name: string }>('webview-crashed', (e) => {
         // ProcessFailed 原生事件：Rust 已按进程类型自动恢复，这里只提示
         setNotif({ title: '页面进程异常，已自动恢复', body: `${e.payload.name}（${e.payload.label}）。详情已写入设置→关于启动日志。` })
         setTimeout(() => setNotif(null), 8000)
       }))
-      reg(await listen<{ kind: string; height: number; wide: boolean }>('chrome-size', (e) => {
-        setHeights((prev) => (prev[e.payload.kind] === e.payload.height ? prev : { ...prev, [e.payload.kind]: e.payload.height }))
-      }))
     })()
     return () => { cancelled = true; uns.forEach((u) => u()) }
-  }, [activeId, active?.url, openInNewTab, openSmart, openUnique, musicAct, syncNetease, fetchAccount, togglePlaylist, clearCache, update, settings.bookmarkPinned, settings.bookmarkMode, broadcast, winAction])
+  }, [activeId, active?.url, openInNewTab, openSmart, openUnique, fetchAccount])
 
   // 主界面链接 / window.open 一律程序内新标签，绝不跳外部浏览器
   useEffect(() => {
@@ -1063,7 +642,7 @@ export default function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') { setBmOpen(false); setNotif(null); setPlaylistOpen(false) }
+      if (e.key === 'Escape') { setBmOpen(false); setNotif(null) }
       if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'b') { e.preventDefault(); setBmOpen((v) => !v) }
       if (e.ctrlKey && e.key.toLowerCase() === 't') {
         e.preventDefault()
@@ -1080,9 +659,15 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey)
   })
 
-  const cb: ChromeCallbacks = {
+  const dragWindow = async (e: React.MouseEvent) => {
+    if ((e.target as HTMLElement).closest('button, .tab-row, input')) return
+    if (inTauri) {
+      const { getCurrentWindow } = await import('@tauri-apps/api/window')
+      getCurrentWindow().startDragging().catch(() => {})
+    }
+  }
+  const cb: TopCallbacks = {
     openSmart,
-    openNew: openUnique,
     updateSettings: update,
     togglePin: (pinned: boolean) => {
       update({ bookmarkPinned: pinned })
@@ -1090,7 +675,7 @@ export default function App() {
       else hideBookmarksNow()
     },
     openSettings: (page) => { setSettingsPage(page); setSettingsOpen(true) },
-    showBookmarks: () => { if (settings.bookmarkMode === 'auto' && !settings.bookmarkPinned) showBookmarksTemp() },
+    showBookmarks: () => { if (settings.bookmarkMode === 'auto' && !settings.bookmarkPinned && !isBlank) showBookmarksTemp() },
     keepBookmarks,
     hideBookmarks: () => {
       if (settings.bookmarkMode === 'auto' && !settings.bookmarkPinned && active?.url) hideBookmarksNow()
@@ -1101,46 +686,18 @@ export default function App() {
     },
     clearCacheReload: () => { clearCache(true) },
     winAction,
+    dragWindow,
     closeNotif: () => setNotif(null),
-    reportHeight: (kind, height) => {
-      setHeights((prev) => (prev[kind] === height ? prev : { ...prev, [kind]: height }))
-    },
-    musicAct: (a) => { musicAct(a) },
-    togglePlaylist,
-    closePlaylist: () => setPlaylistOpen(false),
+    onSearchOpen: setSearchOpen,
   }
 
   const animClass = !settings.macAnim ? 'no-anim' : settings.reduceMotion ? 'reduce-motion' : ''
   const rootStyle = {} as React.CSSProperties
   const sidebarExpanded = settings.sidebarMode !== 'collapsed' || sidebarHover
 
-  const winButtons = (
-    <div className="flex shrink-0 items-center gap-2">
-      {settings.winBtnStyle === 'mac' ? (
-        ([['#ff5f57', '✕', 'close'], ['#febc2e', '−', 'min'], ['#28c840', '＋', 'max']] as const).map(([c, g, a]) => (
-          <button key={a} onClick={() => winAction(a)}
-            className="win-btn-mac flex size-[13px] items-center justify-center rounded-full text-[9px] text-black/60 shadow-sm"
-            style={{ background: c }}><span className="glyph">{g}</span></button>
-        ))
-      ) : (
-        ([['─', 'min'], ['▢', 'max'], ['✕', 'close']] as const).map(([g, a]) => (
-          <button key={a} onClick={() => winAction(a)}
-            className={`btn ${a === 'close' ? 'danger' : ''}`} style={{ width: 44 }}>{g}</button>
-        ))
-      )}
-    </div>
-  )
-
   const newTab = () => {
     const t = blankTab(containerOfEngine(settings.engine))
     setTabs((ts) => [...ts, t]); setActiveId(t.id); setSettingsOpen(false)
-  }
-  const dragWindow = async (e: React.MouseEvent) => {
-    if ((e.target as HTMLElement).closest('button, .tab-row, input')) return
-    if (inTauri) {
-      const { getCurrentWindow } = await import('@tauri-apps/api/window')
-      getCurrentWindow().startDragging().catch(() => {})
-    }
   }
 
   const tabRow = (t: Tab) => (
@@ -1184,28 +741,24 @@ export default function App() {
   return (
     <div ref={rootRef} data-theme={settings.theme}
       className={`shell-bg relative flex h-full flex-col overflow-hidden ${animClass}`} style={rootStyle}>
-      {/* 工具栏：搜索/右上角子图层浮在这一行（真机），预览内嵌渲染 */}
-      <header className="flex h-[42px] shrink-0 items-center gap-2 px-3"
-        onMouseDown={dragWindow}
-        onDoubleClick={(e) => {
-          if ((e.target as HTMLElement).closest('button, input')) return
-          winAction('max')
-        }}
-        onMouseEnter={() => { if (settings.bookmarkMode === 'auto' && !settings.bookmarkPinned && !isBlank) showBookmarksTemp() }}
-      >
-        {settings.winBtnPos === 'left' && winButtons}
-        <div className="min-w-0 flex-1" />
-        {!inTauri && (
-          <div className="absolute top-0 left-1/2 z-20 w-[888px] max-w-[calc(100%-460px)] -translate-x-1/2" style={{ height: heights.search }}>
-            <SearchChrome state={chromeState} cb={cb} />
-          </div>
-        )}
-        {!inTauri && (
-          <div className="absolute top-0 right-2 z-20" style={{ height: heights.corner, width: settings.winBtnPos === 'right' ? (settings.winBtnStyle === 'windows' ? 470 : 380) : 300 }}>
-            <CornerChrome state={chromeState} cb={cb} />
-          </div>
-        )}
-      </header>
+      {/* 顶部工具栏：主界面 DOM 直出，启动即响应，无图层等待 */}
+      <TopBar state={topState} cb={cb} />
+      {cacheBanner && (
+        <div className="anim-fade mx-2 mb-2 flex shrink-0 items-center gap-3 rounded-xl px-5 py-3 text-sm shadow"
+          style={{ background: 'var(--text)', color: 'var(--panel-solid)' }}>
+          <span className="min-w-0 flex-1">网页缓存已达 {cacheBytes !== null ? fmtBytes(cacheBytes) : ''}，超过 1 GB，清理可避免卡顿崩溃。只清缓存，不清登录状态。</span>
+          <button className="shrink-0 rounded-lg px-3 py-1.5 font-semibold"
+            style={{ background: 'var(--panel-solid)', color: 'var(--text)' }}
+            onClick={() => { setCacheBanner(false); setSettingsPage('隐私'); setSettingsOpen(true) }}>去清理</button>
+          <button className="shrink-0" onClick={() => setCacheBanner(false)}>知道了</button>
+        </div>
+      )}
+      {navError && (
+        <div className="anim-fade mx-2 mb-2 shrink-0 rounded-xl px-5 py-3 text-sm shadow"
+          style={{ background: 'var(--text)', color: 'var(--panel-solid)' }}>
+          {navError}
+        </div>
+      )}
 
       <div className="flex min-h-0 flex-1 gap-2 px-2">
         {/* 左侧标签岛：可隐藏（细轨）/ 展开 / 锁定常驻 */}
@@ -1339,10 +892,11 @@ export default function App() {
           )}
         </aside>
 
-        {/* 主面板岛：白色网页占满，访问资料唯一主角 */}
-        <main className="relative min-w-0 flex-1">
-          <div ref={stageRef} className="relative h-full w-full overflow-hidden border" style={{ borderRadius: '18px 18px 0 0', background: 'var(--panel-solid)', borderColor: 'var(--border)' }}
-            >
+        {/* 主面板岛：白色网页占满到底部，无底部状态栏 */}
+        <main className="relative flex min-w-0 flex-1 flex-col">
+          {bookmarkVisible && <BookmarkRow state={topState} cb={cb} />}
+          <div ref={stageRef} className="relative min-h-0 w-full flex-1 overflow-hidden border"
+            style={{ borderRadius: bookmarkVisible ? '0' : '18px 18px 0 0', background: 'var(--panel-solid)', borderColor: 'var(--border)' }}>
             {settingsOpen ? (
               <SettingsPage
                 settings={settings} update={update} page={settingsPage} setPage={setSettingsPage}
@@ -1376,68 +930,10 @@ export default function App() {
               </div>
             ) : null}
 
-            {!inTauri && bookmarkVisible && (
-              <div className="absolute top-0 right-0 left-0 z-20" style={{ height: heights.bookmark }}>
-                <BookmarkChrome state={chromeState} cb={cb} />
-              </div>
-            )}
           </div>
-
-          {cacheBanner && (
-            <div className="anim-fade absolute top-4 left-1/2 z-40 flex max-w-[640px] -translate-x-1/2 items-center gap-3 rounded-xl px-5 py-3 text-sm shadow-xl"
-              style={{ background: 'var(--text)', color: 'var(--panel-solid)' }}>
-              <span>网页缓存已达 {cacheBytes !== null ? fmtBytes(cacheBytes) : ''}，超过 1 GB，清理可避免卡顿崩溃。只清缓存，不清登录状态。</span>
-              <button className="shrink-0 rounded-lg px-3 py-1.5 font-semibold"
-                style={{ background: 'var(--panel-solid)', color: 'var(--text)' }}
-                onClick={() => { setCacheBanner(false); setSettingsPage('隐私'); setSettingsOpen(true) }}>去清理</button>
-              <button className="shrink-0" onClick={() => setCacheBanner(false)}>知道了</button>
-            </div>
-          )}
-          {layerError && (
-            <div className="anim-fade absolute top-4 left-1/2 z-40 flex max-w-[640px] -translate-x-1/2 items-center gap-3 rounded-xl px-5 py-3 text-sm shadow-xl"
-              style={{ background: '#b42318', color: '#fff' }}>
-              <span>{layerError}</span>
-              <button className="shrink-0 rounded-lg bg-white px-3 py-1.5 font-semibold text-black"
-                onClick={() => {
-                  setLayerError(null)
-                  readyKinds.current.clear()
-                  lastLayout.current = ''
-                  if (inTauri) invoke('reload_chrome_layers', { kinds: null }).catch(() => {})
-                  logBoot('用户点重试：重载图层')
-                  setTimeout(() => {
-                    const missing = (settings.musicEnabled ? ['search', 'corner', 'music'] : ['search', 'corner']).filter((k) => !readyKinds.current.has(k))
-                    if (missing.length) setLayerError(`图层仍未恢复（${missing.join('、')}），请把设置→关于的启动日志发给开发者。`)
-                  }, 8000)
-                }}>重试</button>
-            </div>
-          )}
-          {navError && (
-            <div className="anim-fade absolute bottom-4 left-1/2 z-40 max-w-[640px] -translate-x-1/2 rounded-xl px-5 py-3 text-sm shadow-xl"
-              style={{ background: 'var(--text)', color: 'var(--panel-solid)' }}>
-              {navError}
-            </div>
-          )}
         </main>
       </div>
 
-      {/* 底部状态栏：音乐子图层浮在这一行（默认不开启） */}
-      {settings.musicEnabled && <footer className="h-[40px] shrink-0" onMouseDown={dragWindow} />}
-      {!inTauri && settings.musicEnabled && (
-        <>
-          {playlistOpen && (
-            <div className="absolute bottom-[40px] left-0 z-20" style={{ width: 428, height: 460 }}>
-              <PlaylistPanel settings={settings} music={music} playlistOpen={playlistOpen}
-                act={cb.musicAct} togglePlaylist={cb.togglePlaylist}
-                closePlaylist={cb.closePlaylist} openUnique={openUnique} />
-            </div>
-          )}
-          <div className="absolute right-0 bottom-0 left-0 z-20" style={{ height: 40 }}>
-            <MusicBar settings={settings} music={music} playlistOpen={playlistOpen}
-              act={cb.musicAct} togglePlaylist={cb.togglePlaylist}
-              closePlaylist={cb.closePlaylist} openUnique={openUnique} />
-          </div>
-        </>
-      )}
     </div>
   )
 }
@@ -1677,8 +1173,8 @@ function SettingsPage(props: {
         </>}
 
         {page === '展示' && <>
-          <Card title="书签行" desc="只展示一个浏览器的一行，点行首的 G / M 图标切换。显示时拉开横贯整行，浮在网页上，不缩小页面。">
-            <Row title="显示模式" desc="自动隐藏：平时藏起，鼠标移到顶部、点标签按钮或按 Ctrl+Shift+B 时拉开，移开收起；新标签页自动显示">
+          <Card title="书签行" desc="只展示一个浏览器的一行，点行首的 G / M 图标切换。显示时横贯主面板顶部，网页相应下移，不再做浮层图层。">
+            <Row title="显示模式" desc="自动隐藏：平时藏起，鼠标移到顶部或按 Ctrl+Shift+B 时拉开，移开收起；新标签页自动显示。显示时在顶部展开、网页相应下移">
               <Seg value={s.bookmarkMode} onChange={(v) => update({ bookmarkMode: v })} options={[['auto', '自动隐藏'], ['always', '始终显示'], ['never', '始终隐藏']]} />
             </Row>
             <Row title="默认展示" desc="书签行先展示哪个浏览器，之后点 G / M 图标随时切换并记住">
@@ -1697,9 +1193,6 @@ function SettingsPage(props: {
             <Row title="标签栏状态" desc="展开：图标加名字；隐藏：收成细图标轨，悬停临时展开；锁定：常驻展开不自动隐藏">
               <Seg value={s.sidebarMode} onChange={(v) => update({ sidebarMode: v })} options={[['expanded', '展开'], ['collapsed', '隐藏'], ['locked', '锁定']]} />
             </Row>
-          </Card>
-          <Card title="音乐">
-            <Row title="音乐组件" desc="开启：底部状态栏一行歌词+歌单入口，默认不播放、点播放才开始。关闭：状态栏和歌单入口消失，主面板向下占满不留空白"><Switch on={s.musicEnabled} onChange={(v) => update({ musicEnabled: v })} /></Row>
           </Card>
         </>}
 
@@ -1750,7 +1243,7 @@ function SettingsPage(props: {
           <Card title="数据都在本机" desc="书签直接读本机 Chrome / Edge 的文件；网站登录状态存在程序自己的数据目录；设置和标签页存在本机。程序不上传你的浏览数据。">
             <Row title="保存网站登录状态" desc="关掉后每次打开都要重新登录（重启程序后生效）"><Switch on={s.saveLoginState} onChange={(v) => update({ saveLoginState: v })} /></Row>
           </Card>
-          <Card title="缓存" desc="网页缓存太多会卡顿甚至崩溃。清理只删网页缓存和临时文件，不清登录状态、书签、歌单和设置。超过 1 GB 时启动会提示清理。刷新按钮长按或右键可清缓存并刷新当前页。">
+          <Card title="缓存" desc="网页缓存太多会卡顿甚至崩溃。清理只删网页缓存和临时文件，不清登录状态、书签和设置。超过 1 GB 时启动会提示清理。刷新按钮长按或右键可清缓存并刷新当前页。">
             <Row title="当前缓存大小" desc={props.cacheBytes !== null && props.cacheBytes > 1024 ** 3 ? '已超过 1 GB，建议清理' : '网页图片、脚本等缓存文件'}>
               <span className="mono text-sm font-semibold">{props.cacheBytes === null ? '读取中…' : props.fmtBytes(props.cacheBytes)}</span>
             </Row>
@@ -1770,7 +1263,7 @@ function SettingsPage(props: {
                 <h3 className="text-[17px] font-semibold">清理缓存？</h3>
                 <p className="mt-2 text-sm leading-relaxed" style={{ color: 'var(--muted)' }}>
                   将清理网页缓存和临时文件（当前 {props.cacheBytes === null ? '—' : props.fmtBytes(props.cacheBytes)}）。
-                  不清登录状态、书签、歌单和设置，清理后网站首次打开会稍慢一点。
+                  不清登录状态、书签和设置，清理后网站首次打开会稍慢一点。
                 </p>
                 <div className="mt-5 flex justify-end gap-2">
                   <button onClick={() => setConfirmClear(false)}
@@ -1799,13 +1292,13 @@ function SettingsPage(props: {
         </>}
 
         {page === '关于' && <>
-          <Card title="混流 HunFlow" desc="JetBrains 岛屿风格的极简标签页软件：主面板访问资料，左侧标签，书签单行切换，音乐默认不开启。">
+          <Card title="混流 HunFlow" desc="JetBrains 岛屿风格的极简标签页软件：主面板访问资料，左侧标签，书签单行切换。瘦身版：单主窗口，顶部栏在主界面内，启动快、点击即响应。">
             <Row title="版本"><span className="mono text-sm">v{APP_VERSION}</span></Row>
             <Row title="名字" desc="混流 HunFlow，以混屿的「混」起名"><span /></Row>
             <Row title="归属"><span className="text-sm">© 2026 混屿工作室 · chuxians</span></Row>
             <Row title="说明" desc="个人开源项目，完全免费。收费卖本工具的一律是骗子，请只从官方仓库下载。"><span /></Row>
           </Card>
-          <Card title="启动日志" desc="图层就绪与启动耗时分段记录，出问题时复制发给开发者定位。">
+          <Card title="启动日志" desc="启动与崩溃恢复分段记录，出问题时复制发给开发者定位。">
             <div className="flex gap-2 pb-2">
               <button className="flex h-8 items-center rounded-lg border px-4 text-sm" style={{ borderColor: 'var(--border)', background: 'var(--panel)' }} onClick={async () => {
                 const text = inTauri ? await invoke<string>('read_startup_log').catch(() => '') : '网页预览无日志'

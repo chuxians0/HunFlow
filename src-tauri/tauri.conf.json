@@ -2,13 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "app": {
     "security": {
-      "csp": null,
-      "assetProtocol": {
-        "enable": true,
-        "scope": [
-          "$TEMP/hunflow-audio-*"
-        ]
-      }
+      "csp": null
     },
     "windows": [
       {
@@ -60,5 +54,5 @@
   },
   "identifier": "com.chuxians.hunflow",
   "productName": "HunFlow",
-  "version": "1.0.2"
+  "version": "1.1.0"
 }

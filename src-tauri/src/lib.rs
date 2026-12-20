@@ -1,5 +1,3 @@
-mod soda;
-
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -10,19 +8,12 @@ use tauri::{
     WindowEvent,
 };
 
-// v0.1.4 架构（修 v0.1.2/v0.1.3 频闪、闪退、无响应）：
-// 彻底删除音乐/下拉的独立透明覆盖层窗口（always_on_top 顶层窗）。
-// 那条路线的根源问题：透明顶层窗点击会抢激活焦点，主窗口 Focused(false)
-// 又触发覆盖层隐藏/显示互相打架；覆盖层位置靠 Rust 跟随主窗口同步，
-// 主窗口移动/缩放/失焦都要碰窗口 API，DWM 反复重合成透明窗而频闪；
-// 覆盖层一旦隐藏状态与缓存不一致，就会以透明状态盖在网页上吞点击，
-// 表现为无响应。v0.1.3 去掉 WebGL 后仍闪退/无响应，说明问题在窗口路线本身。
-//
-// 新架构：所有浮层都是主窗口内的透明子 WebView 图层（和程序内网页
-// 同一机制），在 setup 阶段预创建、紧贴组件本身大小、随主窗口天然
-// 移动/最小化，不需要位置同步、不抢窗口焦点、不是顶层窗。
-// 子 WebView 矩形之外的区域不挡网页点击；矩形只在组件展开/收起时
-// 变化，静止时零窗口 API 调用。白色网页面板大小永不变，浮层不占布局。
+// v1.1.0 瘦身架构：单主窗口 + 内容 WebView。
+// 顶部工具栏/书签行/搜索建议/文件夹下拉/设置全在主界面 DOM，
+// 不再有 search/corner/bookmark/music/playlist 子 WebView 图层，
+// 也没有图层就绪看门狗。子 WebView 只剩内容层：双容器回退视图
+// （content / content-edge）+ 标签池（上限 3），精确贴合主面板
+// stage 矩形；顶部 DOM 展开时 stage 变矮，bounds 同步推下网页。
 
 #[derive(Default)]
 struct AppState {
@@ -30,7 +21,7 @@ struct AppState {
     bounds_applied: Mutex<HashMap<String, (i32, i32, u32, u32, bool)>>,
 }
 
-const CHILD_LABELS: [&str; 6] = ["content", "search", "bookmark", "corner", "music", "playlist"];
+const CHILD_LABELS: [&str; 2] = ["content", "content-edge"];
 
 // ---------- 启动自检日志 ----------
 // v0.1.8 真机顶部/底部图层等约 4 分钟才出现：图层初始隐藏、靠主界面
@@ -239,78 +230,7 @@ fn watch_process_failed(wv: &tauri::Webview) {
     let _ = wv;
 }
 
-/// 图层看门狗重试：重载图层页面（JS 卡死/未就绪时恢复）。
-/// v0.2.4：只重载传入的缺失图层（kinds 为空/null 才全部重载，
-/// 用户点重试时用）。旧版一个图层慢就全部重载，已就绪图层被
-/// 打回重来，真机 3-8 秒轮流未就绪、越重载越慢。
-#[tauri::command]
-fn reload_chrome_layers(app: AppHandle, kinds: Option<Vec<String>>) -> Result<(), String> {
-    let targets: Vec<String> = match kinds {
-        Some(k) if !k.is_empty() => k,
-        _ => ["search", "bookmark", "corner", "music", "playlist"]
-            .iter().map(|s| s.to_string()).collect(),
-    };
-    log_line(&app, &format!("看门狗：重载浮层图层页面 {}", targets.join(",")));
-    for kind in &targets {
-        if let Some(wv) = app.get_webview(kind) {
-            let _ = wv.eval("location.reload()");
-        } else {
-            log_line(&app, &format!("看门狗：图层 {kind} 不存在"));
-        }
-    }
-    Ok(())
-}
-
-/// 图层 z 序：bookmark/search/corner/music/playlist 永远在网页层之上。
-/// 池标签 WebView 后创建，天然盖住先创建的浮层图层，书签行滑出
-/// 被网页盖住（真机截图）。每次网页层/书签层显示后，把浮层图层
-/// 按序 SetWindowPos(HWND_TOP) 提到最前，bookmark 最后提、最高。
-fn bring_chrome_layers_to_front(app: &AppHandle) {
-    #[cfg(windows)]
-    {
-        use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
-        use windows::Win32::UI::WindowsAndMessaging::{
-            EnumChildWindows, GetWindowRect, SetWindowPos, HWND_TOP,
-            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        };
-        let Some(main) = app.get_window("main") else { return };
-        let Ok(main_hwnd) = main.hwnd() else { return };
-        let main_hwnd = HWND(main_hwnd.0 as *mut core::ffi::c_void);
-        // Tauri Webview 不暴露子 HWND：枚举主窗口直接子窗口，
-        // 浮层图层高度 <=460（书签/搜索/右上角/音乐 40-42、
-        // 歌单 460），网页层与主界面接近全高。按高度从大到小
-        // 依次提到最前，最终书签行等矮图层在最上层。
-        let mut children: Vec<HWND> = Vec::new();
-        unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
-            let vec = &mut *(lparam.0 as *mut Vec<HWND>);
-            vec.push(hwnd);
-            BOOL(1)
-        }
-        unsafe {
-            let _ = EnumChildWindows(
-                main_hwnd, Some(collect),
-                LPARAM(&mut children as *mut Vec<HWND> as isize));
-            let mut layers: Vec<(i32, HWND)> = children.into_iter()
-                .filter_map(|hwnd| {
-                    let mut rect = RECT::default();
-                    if GetWindowRect(hwnd, &mut rect).is_err() { return None; }
-                    let h = rect.bottom - rect.top;
-                    if h > 0 && h <= 470 { Some((h, hwnd)) } else { None }
-                })
-                .collect();
-            layers.sort_by_key(|(h, _)| std::cmp::Reverse(*h));
-            for (_, hwnd) in layers {
-                let _ = SetWindowPos(
-                    hwnd, HWND_TOP, 0, 0, 0, 0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            }
-        }
-    }
-    #[cfg(not(windows))]
-    let _ = app;
-}
-
-/// 统一设置子 WebView（网页层 / 搜索 / 书签 / 右上角 / 音乐）的边界与可见性。
+/// 统一设置内容子 WebView（双容器回退视图 / 标签池）的边界与可见性。
 /// 前端布局变化时调用；边界没变直接返回，静止零调用、零重绘。
 #[tauri::command]
 fn webview_set_bounds(
@@ -368,10 +288,6 @@ fn webview_set_bounds(
     match applied {
         Ok(()) => {
             state.bounds_applied.lock().unwrap().insert(label.clone(), key);
-            // 网页层或浮层刚显示：浮层图层提到网页之上（书签最高）
-            if visible {
-                bring_chrome_layers_to_front(&app);
-            }
             // bounds 日志限流：侧栏动画时每帧四视图 bounds 刷屏，
             // 写文件本身就是响应慢来源之一。同图层 2 秒内只记一次，
             // 显隐变化必记；被抑制次数合并进下一条。
@@ -744,42 +660,11 @@ fn close_tab_webview(app: AppHandle, tab_id: String, container: Option<String>) 
     }
 }
 
-// ---------- 汽水分享链接解析 ----------
-// 汽水没有网页听歌入口（music.douyin.com 是音乐人合作平台）。
-// 分享页 HTML 的 _ROUTER_DATA 里有歌名/歌手/封面/带时间歌词/音频流，
-// 在 Rust 侧抓取解析（前端 fetch 有 CORS 问题），返回给前端导入播放。
-// 音频流是签名地址会过期，前端播放前按分享链接重新解析。
-
-#[derive(Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct LyricLine {
-    pub start_ms: i64,
-    pub end_ms: i64,
-    pub text: String,
-}
-
-#[derive(Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct SharedSong {
-    pub id: String,
-    pub title: String,
-    pub artist: String,
-    pub cover: Option<String>,
-    pub duration: Option<f64>,
-    pub lyrics: Vec<LyricLine>,
-    pub audio_url: Option<String>,
-    pub share_url: String,
-    pub track_id: Option<String>,
-    pub netease_id: Option<i64>,
-    pub soda_cache: bool,
-}
-
-
 // ---------- 统一 HTTP 客户端：走 Windows 系统代理 ----------
 // 浩平电脑用 v2rayN 系统代理：Chrome 走代理、直连 Google 被墙。
 // 旧版 reqwest 直连，账号资料请求直接失败报英文错。现在读取注册表
 // Internet Settings 的系统代理（ProxyEnable/ProxyServer/ProxyOverride），
-// 账号/网易云/汽水等所有外部请求统一走它；无系统代理时看环境变量。
+// 账号/favicon 等所有外部请求统一走它；无系统代理时看环境变量。
 fn parse_proxy_server(raw: &str) -> Option<String> {
     let raw = raw.trim();
     if raw.is_empty() { return None; }
@@ -886,405 +771,6 @@ fn friendly_net_error(service: &str, e: &reqwest::Error) -> String {
     } else {
         format!("{service}请求失败（网络或代理问题），确认代理开启后重试。")
     }
-}
-
-#[tauri::command]
-async fn resolve_qishui_share(url: String) -> Result<SharedSong, String> {
-    let parsed: tauri::Url = url.parse().map_err(|e| format!("链接格式不对：{e}"))?;
-    let host = parsed.host_str().unwrap_or("");
-    if !(host == "douyin.com" || host.ends_with(".douyin.com")) {
-        return Err("只支持汽水音乐分享链接（qishui.douyin.com）".to_string());
-    }
-    let client = http_client(8)?;
-    let html = client
-        .get(url.clone())
-        .send()
-        .await
-        .map_err(|e| friendly_net_error("汽水分享页", &e))?
-        .error_for_status()
-        .map_err(|e| friendly_net_error("汽水分享页", &e))?
-        .text()
-        .await
-        .map_err(|e| friendly_net_error("汽水分享页", &e))?;
-    let marker = "_ROUTER_DATA = ";
-    let start = html
-        .find(marker)
-        .map(|i| i + marker.len())
-        .ok_or("分享页里没找到歌曲数据，可能不是汽水歌曲分享链接")?;
-    let mut stream = serde_json::Deserializer::from_str(&html[start..]).into_iter::<serde_json::Value>();
-    let data = stream
-        .next()
-        .ok_or("分享页数据不完整")?
-        .map_err(|e| format!("分享页数据解析失败：{e}"))?;
-    let aw = data
-        .pointer("/loaderData/track_page/audioWithLyricsOption")
-        .ok_or("没解析到歌曲，可能不是单曲分享链接（歌单链接暂不支持）")?;
-    let title = aw
-        .get("trackName")
-        .and_then(|v| v.as_str())
-        .ok_or("没解析到歌名，可能不是单曲分享链接（歌单链接暂不支持）")?
-        .to_string();
-    let track_id = aw.get("track_id").and_then(|v| {
-        v.as_str().map(|s| s.to_string()).or_else(|| v.as_i64().map(|n| n.to_string()))
-    });
-    let lyrics = aw
-        .pointer("/lyrics/sentences")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|x| {
-                    Some(LyricLine {
-                        start_ms: x.get("startMs")?.as_i64().unwrap_or(0),
-                        end_ms: x.get("endMs")?.as_i64().unwrap_or(0),
-                        text: x.get("text")?.as_str()?.trim().to_string(),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    Ok(SharedSong {
-        id: format!("qishui-{}", track_id.clone().unwrap_or_else(|| url.clone())),
-        title,
-        artist: aw
-            .get("artistName")
-            .and_then(|v| v.as_str())
-            .unwrap_or("未知歌手")
-            .to_string(),
-        cover: aw.get("coverURL").and_then(|v| v.as_str()).map(|s| s.to_string()),
-        duration: aw.get("duration").and_then(|v| v.as_f64()),
-        lyrics,
-        audio_url: aw.get("url").and_then(|v| v.as_str()).map(|s| s.to_string()),
-        share_url: url,
-        track_id,
-        netease_id: None,
-        soda_cache: false,
-    })
-}
-
-// ---------- 网易云真实歌单 ----------
-// 利用程序内已登录的网易云会话：从内容子 WebView 读 music.163.com 的
-// cookie（MUSIC_U），在 Rust 侧带 cookie 请求官方接口。已登录自动同步
-// 歌单与歌曲；播放地址/歌词点歌时现取。拿不到如实返回，不用示例冒充。
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct NeteasePlaylist {
-    pub id: i64,
-    name: String,
-    count: i64,
-    pub cover: Option<String>,
-    own: bool,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct NeteaseSync {
-    logged_in: bool,
-    nickname: String,
-    playlists: Vec<NeteasePlaylist>,
-    playlist_id: i64,
-    songs: Vec<SharedSong>,
-    liked_ids: Vec<i64>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct NeteaseSongPlay {
-    pub audio_url: Option<String>,
-    pub lyrics: Vec<LyricLine>,
-}
-
-fn netease_cookie_header(app: &AppHandle) -> Result<String, String> {
-    let url: tauri::Url = "https://music.163.com/".parse().unwrap();
-    let mut seen = std::collections::HashSet::new();
-    let mut parts = vec![];
-    // 网易云登录在 Google 容器（旧目录），只读该容器
-    for wv in content_webviews_in(app, "google") {
-        if let Ok(cookies) = wv.cookies_for_url(url.clone()) {
-            for c in cookies {
-                if seen.insert(c.name().to_string()) {
-                    parts.push(format!("{}={}", c.name(), c.value()));
-                }
-            }
-        }
-    }
-    if parts.is_empty() {
-        return Err("还没检测到网易云登录".to_string());
-    }
-    Ok(parts.join("; "))
-}
-
-async fn netease_get(
-    client: &reqwest::Client,
-    cookie: &str,
-    path: &str,
-) -> Result<serde_json::Value, String> {
-    client
-        .get(format!("https://music.163.com{path}"))
-        .header("Cookie", cookie)
-        .header("Referer", "https://music.163.com/")
-        .send()
-        .await
-        .map_err(|e| friendly_net_error("网易云", &e))?
-        .error_for_status()
-        .map_err(|e| friendly_net_error("网易云", &e))?
-        .json::<serde_json::Value>()
-        .await
-        .map_err(|e| format!("网易云接口数据解析失败：{e}"))
-}
-
-
-async fn netease_playlist_songs(
-    client: &reqwest::Client,
-    cookie: &str,
-    playlist_id: i64,
-) -> Result<Vec<SharedSong>, String> {
-    let detail = netease_get(client, cookie, &format!("/api/v1/playlist/detail?id={playlist_id}")).await?;
-    let ids: Vec<i64> = detail
-        .pointer("/playlist/trackIds")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|x| x.get("id").and_then(|i| i.as_i64()))
-                .take(300)
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut songs = Vec::new();
-    for chunk in ids.chunks(100) {
-        let c = chunk
-            .iter()
-            .map(|id| format!("{{\"id\":{id}}}"))
-            .collect::<Vec<_>>()
-            .join(",");
-        let encoded = format!("[{c}]")
-            .replace('[', "%5B")
-            .replace(']', "%5D")
-            .replace('{', "%7B")
-            .replace('}', "%7D")
-            .replace('"', "%22")
-            .replace(',', "%2C");
-        let data = netease_get(client, cookie, &format!("/api/v3/song/detail?c={encoded}")).await?;
-        if let Some(arr) = data.get("songs").and_then(|v| v.as_array()) {
-            for t in arr {
-                let Some(id) = t.get("id").and_then(|v| v.as_i64()) else { continue };
-                let artist = t
-                    .get("ar")
-                    .and_then(|v| v.as_array())
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|x| x.get("name").and_then(|n| n.as_str()))
-                            .collect::<Vec<_>>()
-                            .join(" / ")
-                    })
-                    .unwrap_or_default();
-                songs.push(SharedSong {
-                    id: format!("netease-{id}"),
-                    title: t.get("name").and_then(|v| v.as_str()).unwrap_or("未知歌曲").to_string(),
-                    artist,
-                    cover: t.pointer("/al/picUrl").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                    duration: t.get("dt").and_then(|v| v.as_f64()).map(|ms| ms / 1000.0),
-                    lyrics: vec![],
-                    audio_url: None,
-                    share_url: format!("https://music.163.com/song?id={id}"),
-                    track_id: None,
-                    netease_id: Some(id),
-                    soda_cache: false,
-                });
-            }
-        }
-    }
-    Ok(songs)
-}
-
-/// 汽水音频代理：签名流直连在 WebView2 里常被 Referer/UA 防盗链拦或
-/// 签名过期（真机《隐身刺客》时间不动）。播放前重新解析分享页，
-/// Rust 带浏览器头下载到临时文件，前端用 asset 协议播本地文件。
-#[tauri::command]
-async fn fetch_qishui_audio(share_url: String) -> Result<String, String> {
-    let song = resolve_qishui_share(share_url).await?;
-    let audio_url = song.audio_url.ok_or("分享页没有解析到音频流")?;
-    let client = http_client(30)?;
-    let bytes = client.get(&audio_url)
-        .header("Referer", "https://qishui.douyin.com/")
-        .send().await.map_err(|e| friendly_net_error("汽水音频", &e))?
-        .error_for_status().map_err(|e| friendly_net_error("汽水音频", &e))?
-        .bytes().await.map_err(|e| friendly_net_error("汽水音频", &e))?;
-    if bytes.len() < 10240 {
-        return Err(format!("音频流异常（仅 {} 字节），可能被防盗链拦截", bytes.len()));
-    }
-    let name = format!("hunflow-audio-{}.m4a", song.track_id.clone().unwrap_or_else(|| song.id.clone()));
-    let path = std::env::temp_dir().join(name);
-    std::fs::write(&path, &bytes).map_err(|e| format!("音频缓存写入失败：{e}"))?;
-    Ok(path.to_string_lossy().to_string())
-}
-
-#[tauri::command]
-async fn netease_sync(app: AppHandle, playlist_id: Option<i64>) -> Result<NeteaseSync, String> {
-    let cookie = netease_cookie_header(&app)?;
-    if !cookie.contains("MUSIC_U=") {
-        return Ok(NeteaseSync {
-            logged_in: false,
-            nickname: String::new(),
-            playlists: vec![],
-            playlist_id: 0,
-            songs: vec![],
-            liked_ids: vec![],
-        });
-    }
-    let client = http_client(8)?;
-    let account = netease_get(&client, &cookie, "/api/nuser/account/get").await?;
-    let profile = account.get("profile").cloned().unwrap_or(serde_json::Value::Null);
-    let uid = profile.get("userId").and_then(|v| v.as_i64());
-    let Some(uid) = uid else {
-        return Ok(NeteaseSync {
-            logged_in: false,
-            nickname: String::new(),
-            playlists: vec![],
-            playlist_id: 0,
-            songs: vec![],
-            liked_ids: vec![],
-        });
-    };
-    let nickname = profile
-        .get("nickname")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let list = netease_get(
-        &client,
-        &cookie,
-        &format!("/api/user/playlist?uid={uid}&limit=100&offset=0"),
-    )
-    .await?;
-    let mut playlists: Vec<NeteasePlaylist> = list
-        .get("playlist")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|p| {
-                    Some(NeteasePlaylist {
-                        id: p.get("id")?.as_i64()?,
-                        name: p.get("name")?.as_str()?.to_string(),
-                        count: p.get("trackCount").and_then(|v| v.as_i64()).unwrap_or(0),
-                        cover: p.get("coverImgUrl").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                        own: p.pointer("/creator/userId").and_then(|v| v.as_i64()) == Some(uid),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    playlists.sort_by_key(|p| !p.own);
-    let chosen = playlist_id
-        .filter(|id| playlists.iter().any(|p| p.id == *id))
-        .or_else(|| playlists.first().map(|p| p.id))
-        .unwrap_or(0);
-    let songs = if chosen != 0 {
-        netease_playlist_songs(&client, &cookie, chosen).await?
-    } else {
-        vec![]
-    };
-    // 「我喜欢的音乐」歌单的歌曲 id 集合：所有歌单里属于喜欢的红心点亮
-    let liked_playlist = playlists.iter()
-        .find(|p| p.own && p.name.contains("喜欢的音乐"))
-        .map(|p| p.id);
-    let mut liked_ids: Vec<i64> = vec![];
-    if let Some(lid) = liked_playlist {
-        if let Ok(detail) = netease_get(&client, &cookie, &format!("/api/v1/playlist/detail?id={lid}")).await {
-            if let Some(ids) = detail.pointer("/playlist/trackIds").and_then(|v| v.as_array()) {
-                liked_ids = ids.iter().filter_map(|t| t.get("id").and_then(|v| v.as_i64())).collect();
-            }
-        }
-    }
-    Ok(NeteaseSync {
-        logged_in: true,
-        nickname,
-        playlists,
-        playlist_id: chosen,
-        songs,
-        liked_ids,
-    })
-}
-
-fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
-    let mut lines: Vec<(i64, String)> = vec![];
-    for raw in lrc.lines() {
-        let mut rest = raw;
-        let mut stamps = vec![];
-        while rest.starts_with('[') {
-            let Some(close) = rest.find(']') else { break };
-            let tag = &rest[1..close];
-            let parts: Vec<&str> = tag.split(':').collect();
-            if parts.len() == 2 {
-                if let (Ok(min), Ok(sec)) = (parts[0].parse::<i64>(), parts[1].parse::<f64>()) {
-                    stamps.push(min * 60000 + (sec * 1000.0) as i64);
-                }
-            }
-            rest = &rest[close + 1..];
-        }
-        let text = rest.trim().to_string();
-        if !text.is_empty() {
-            for st in stamps {
-                lines.push((st, text.clone()));
-            }
-        }
-    }
-    lines.sort_by_key(|(st, _)| *st);
-    lines
-        .iter()
-        .enumerate()
-        .map(|(i, (st, text))| LyricLine {
-            start_ms: *st,
-            end_ms: lines.get(i + 1).map(|(n, _)| *n).unwrap_or(st + 5000),
-            text: text.clone(),
-        })
-        .collect()
-}
-
-/// 点红心真同步网易云喜欢状态
-#[tauri::command]
-async fn netease_like(app: AppHandle, id: i64, like: bool) -> Result<(), String> {
-    let cookie = netease_cookie_header(&app)?;
-    let csrf = cookie.split(';').map(|x| x.trim())
-        .find_map(|x| x.strip_prefix("__csrf=")).unwrap_or("").to_string();
-    let client = http_client(8)?;
-    let resp = client
-        .post(format!("https://music.163.com/api/song/like?trackId={id}&like={like}&csrf_token={csrf}"))
-        .header("Cookie", &cookie)
-        .header("Referer", "https://music.163.com/")
-        .send().await.map_err(|e| format!("红心同步失败：{e}"))?;
-    let v: serde_json::Value = resp.json().await.map_err(|e| format!("红心同步失败：{e}"))?;
-    if v.get("code").and_then(|c| c.as_i64()) == Some(200) { Ok(()) }
-    else { Err(format!("红心同步失败：{}", v.get("message").and_then(|m| m.as_str()).unwrap_or("网易云拒绝"))) }
-}
-
-#[tauri::command]
-async fn netease_song(app: AppHandle, id: i64) -> Result<NeteaseSongPlay, String> {
-    let cookie = netease_cookie_header(&app)?;
-    let client = http_client(8)?;
-    let play = netease_get(
-        &client,
-        &cookie,
-        &format!("/api/song/enhance/player/url/v1?ids=%5B{id}%5D&level=standard&encodeType=mp3"),
-    )
-    .await?;
-    let audio_url = play
-        .pointer("/data/0/url")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-    let lyric = netease_get(
-        &client,
-        &cookie,
-        &format!("/api/song/lyric?id={id}&lv=-1&kv=-1&tv=-1"),
-    )
-    .await
-    .unwrap_or(serde_json::Value::Null);
-    let lyrics = lyric
-        .pointer("/lrc/lyric")
-        .and_then(|v| v.as_str())
-        .map(parse_lrc)
-        .unwrap_or_default();
-    Ok(NeteaseSongPlay { audio_url, lyrics })
 }
 
 // ---------- 同步标签页 / 历史记录：读本机 Chrome / Edge 本地数据 ----------
@@ -2601,17 +2087,6 @@ fn clear_cache_blocking(roots: Vec<PathBuf>) -> ClearCacheResult {
 }
 
 
-/// 书签固定按钮可靠链路：corner 图层点击走 Rust 命令广播目标状态，
-/// 不依赖图层间 emitTo（真机 v0.2.5 点击无作用，事件可能在监听
-/// 重注册间隙丢失）。Rust 落日志并 emit 到 main，主界面收到再落日志。
-#[tauri::command]
-fn set_bookmark_pinned(app: AppHandle, pinned: bool) -> Result<(), String> {
-    log_line(&app, &format!("书签固定命令：pinned={pinned}（corner 经 Rust 广播）"));
-    app.emit_to("main", "chrome-toggle-pin", serde_json::json!({ "pinned": pinned }))
-        .map_err(|e| format!("广播固定状态失败：{e}"))
-}
-
-
 // ---------- 网站真实图标（多源，走系统代理，文件缓存） ----------
 // v1.0.0：抖音等站点字母占位问题。旧版只靠 WebView <img> 直连
 // /favicon.ico，部分站点该路径返回 HTML 或被拦。改 Rust 多源抓取：
@@ -2885,28 +2360,17 @@ pub fn run() {
             content_navigate,
             content_history,
             close_tab_webview,
-            resolve_qishui_share,
-            fetch_qishui_audio,
-            netease_sync,
-            netease_like,
-            netease_song,
             account_profiles,
             read_browser_sync,
             cache_info,
             clear_cache,
             log_event,
             read_startup_log,
-            reload_chrome_layers,
-            set_bookmark_pinned,
             fetch_favicon,
             compat_mode_status,
             set_compat_mode,
             autostart_status,
-            set_autostart,
-            soda::soda_cache_songs,
-            soda::soda_now_playing,
-            soda::soda_control,
-            soda::soda_launch
+            set_autostart
         ])
         .setup(|app| {
             let handle = app.handle().clone();
@@ -2928,7 +2392,7 @@ pub fn run() {
             }
 
             // 1) 程序内网页子 WebView（主线程预创建、about:blank、隐藏）。
-            // 所有入口（书签、搜索、设置链接、音乐登录、页面内
+            // 所有入口（书签、搜索、设置链接、页面内
             // target=_blank / window.open）都只 navigate 它或转程序内
             // 新标签，绝不跳 Chrome / Edge。登录态存在独立数据目录。
             // 双容器共用回退视图各一个：content=Google 容器（旧目录），
@@ -2949,47 +2413,10 @@ pub fn run() {
                 }
             }
 
-            // 2) 浮层子 WebView 图层：搜索 / 书签 / 右上角 / 音乐。
-            // 透明背景、紧贴组件矩形、创建顺序在网页层之后所以浮在网页上。
-            // 它们是主窗口的子图层，不是独立窗口：随主窗口移动/最小化/
-            // 缩放天然跟随，不抢窗口焦点，不需要位置同步。
-            // 初始隐藏，主界面挂载后按布局逐个定位显示。
-            // 图层按默认窗口 1440x900 布局直接显示，不等主界面 invoke：
-            // 主界面挂载后会按真实尺寸纠正。初始隐藏等定位是 v0.1.8
-            // 图层迟迟不出现的一环，启动任务再忙顶部/底部也先有。
-            log_line(&handle, &format!(
-                "双容器隔离：Google 容器目录 {} / Edge 容器目录 {}",
-                container_data_dir(&handle, "google").display(),
-                container_data_dir(&handle, "microsoft").display()));
-            log_line(&handle, "setup 开始：预创建网页层与浮层图层");
-            let layer_rects: [(&str, f64, f64, f64, f64, bool); 5] = [
-                ("search", 276.0, 0.0, 888.0, 42.0, true),
-                ("bookmark", 246.0, 14.0, 1180.0, 42.0, false),
-                ("corner", 1132.0, 0.0, 300.0, 42.0, true),
-                ("music", 0.0, 860.0, 1440.0, 40.0, true),
-                ("playlist", 0.0, 400.0, 428.0, 460.0, false),
-            ];
-            for (kind, x, y, w, h, visible) in layer_rects {
-                let builder = WebviewBuilder::new(
-                    kind,
-                    WebviewUrl::App(format!("chrome.html#{kind}").into()),
-                )
-                .transparent(true)
-                .additional_browser_args(&browser_args(&handle));
-                match main.add_child(
-                    builder,
-                    LogicalPosition::new(x, y),
-                    LogicalSize::new(w, h),
-                ) {
-                    Ok(wv) => {
-                        watch_process_failed(&wv);
-                        if !visible { let _ = wv.hide(); }
-                        log_line(&handle, &format!("图层 {kind} 已创建 visible={visible}"));
-                    }
-                    Err(e) => log_line(&handle, &format!("预创建浮层图层 {kind} 失败：{e}")),
-                }
-            }
-            log_line(&handle, "setup 完成：图层已按默认布局显示");
+            // v1.1.0 瘦身：取消全部 chrome 子 WebView 图层（search/
+            // corner/bookmark/music/playlist），顶部栏/书签/设置全在
+            // 主界面 DOM，启动无图层等待、点击即响应。只剩内容 WebView。
+            log_line(&handle, "setup 完成：单主窗口 DOM 顶部栏 + 内容 WebView，无浮层图层");
             Ok(())
         })
         .on_window_event(|window, event| {

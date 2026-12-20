@@ -1,6 +1,6 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
-  "description": "HunFlow main window and in-window chrome layers",
+  "description": "HunFlow main window (single window, DOM top bar, content webviews only)",
   "identifier": "default",
   "permissions": [
     "core:default",
@@ -17,10 +17,6 @@
     "main"
   ],
   "webviews": [
-    "main",
-    "search",
-    "bookmark",
-    "corner",
-    "music"
+    "main"
   ]
 }

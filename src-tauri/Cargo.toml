@@ -1,6 +1,6 @@
 [package]
 name = "hunflow"
-version = "1.0.2"
+version = "1.1.0"
 description = "混流 HunFlow- 极简标签页软件"
 authors = ["chuxians0"]
 edition = "2021"
@@ -28,8 +28,8 @@ lto = true
 opt-level = "s"
 strip = true
 
-# 本机汽水音乐接入：Windows 系统媒体会话（SMTC）读正在播放并控制，
-# 方法参考岛仔 Daozai（MIT）。只在 Windows 目标引入。
+# webview2-com 只为 ProcessFailed 原生事件（崩溃恢复），与 wry 0.58
+# 对齐；tauri 升 minor 时须同步核对。v1.1.0 删音乐后 windows crate
+# （SMTC 媒体会话/图层 z 序）已整体移除。
 [target.'cfg(windows)'.dependencies]
-webview2-com = "0.39" # 与 wry 0.58 对齐（ProcessFailed 原生事件）；tauri 升 minor 时须同步核对
-windows = { version = "0.58", features = ["Media_Control", "Foundation", "Foundation_Collections", "Win32_System_Com", "Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+webview2-com = "0.39"
