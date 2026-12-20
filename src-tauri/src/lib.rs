@@ -558,24 +558,58 @@ fn make_content_builder(
 // 网页层矩形全程不动。overlay 创建/显示失败时前端回退 DOM 浮层
 // 并临时隐藏网页层。
 #[cfg(windows)]
-fn bring_overlay_front(wv: &tauri::Webview) {
-    use windows::Win32::Foundation::HWND;
+fn bring_overlay_front(app: &AppHandle, rect: (f64, f64, f64, f64)) {
+    // tauri::Webview 没有 hwnd()：枚举主窗口子 HWND，按矩形匹配
+    // overlay（逻辑坐标 × 缩放），SetWindowPos 提至最前盖住内容层。
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
     use windows::Win32::UI::WindowsAndMessaging::{
-        SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        EnumChildWindows, GetWindowRect, SetWindowPos, HWND_TOP, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE,
     };
-    if let Ok(hwnd) = wv.hwnd() {
-        unsafe {
-            let _ = SetWindowPos(
-                HWND(hwnd.0),
-                Some(HWND_TOP),
-                0, 0, 0, 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
+    let Some(main) = app.get_window("main") else { return };
+    let Ok(main_hwnd) = main.hwnd() else { return };
+    let scale = main.scale_factor().unwrap_or(1.0);
+    let (tx, ty, tw, th) = (
+        (rect.0 * scale).round() as i32,
+        (rect.1 * scale).round() as i32,
+        (rect.2 * scale).round() as i32,
+        (rect.3 * scale).round() as i32,
+    );
+    unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let list = &mut *(lparam.0 as *mut Vec<HWND>);
+        list.push(hwnd);
+        BOOL(1)
+    }
+    let mut children: Vec<HWND> = Vec::new();
+    unsafe {
+        let _ = EnumChildWindows(
+            Some(HWND(main_hwnd.0)),
+            Some(collect),
+            LPARAM(&mut children as *mut Vec<HWND> as isize),
+        );
+        let mut origin = POINT { x: 0, y: 0 };
+        let _ = ClientToScreen(HWND(main_hwnd.0), &mut origin);
+        for child in children {
+            let mut r = RECT::default();
+            if GetWindowRect(child, &mut r).is_err() {
+                continue;
+            }
+            let (cx, cy) = (r.left - origin.x, r.top - origin.y);
+            let (cw, ch) = (r.right - r.left, r.bottom - r.top);
+            if (cx - tx).abs() <= 2 && (cy - ty).abs() <= 2
+                && (cw - tw).abs() <= 2 && (ch - th).abs() <= 2
+            {
+                let _ = SetWindowPos(
+                    child, Some(HWND_TOP), 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
         }
     }
 }
 #[cfg(not(windows))]
-fn bring_overlay_front(_wv: &tauri::Webview) {}
+fn bring_overlay_front(_app: &AppHandle, _rect: (f64, f64, f64, f64)) {}
 
 async fn ensure_overlay(app: &AppHandle) -> Result<(), String> {
     if app.get_webview("overlay").is_some() {
@@ -629,7 +663,7 @@ async fn overlay_show(
             wv.set_size(Size::Logical(LogicalSize::new(width.max(1.0), height.max(1.0))))
                 .map_err(|e| format!("浮层尺寸失败：{e}"))?;
             wv.show().map_err(|e| format!("浮层显示失败：{e}"))?;
-            bring_overlay_front(&wv);
+            bring_overlay_front(&app2, (x, y, width, height));
             app2.emit_to("overlay", "overlay-state", payload)
                 .map_err(|e| format!("浮层数据发送失败：{e}"))?;
             Ok(())
@@ -656,7 +690,7 @@ fn overlay_resize(app: AppHandle, state: tauri::State<AppState>, height: f64) ->
     if let Some(wv) = app.get_webview("overlay") {
         wv.set_size(Size::Logical(LogicalSize::new(w.max(1.0), height.max(1.0))))
             .map_err(|e| format!("浮层高度调整失败：{e}"))?;
-        bring_overlay_front(&wv);
+        bring_overlay_front(&app, (x, y, w, height));
     }
     Ok(())
 }
