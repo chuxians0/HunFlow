@@ -376,7 +376,8 @@ fn webview_set_bounds(
             // 写文件本身就是响应慢来源之一。同图层 2 秒内只记一次，
             // 显隐变化必记；被抑制次数合并进下一条。
             {
-                            static LAST_LOG_MS: Mutex<Option<HashMap<String, (u64, bool, u64)>>> = Mutex::new(None);
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static LAST_LOG_MS: Mutex<Option<HashMap<String, (u64, bool, u64)>>> = Mutex::new(None);
                 static SUPPRESSED: AtomicU64 = AtomicU64::new(0);
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
