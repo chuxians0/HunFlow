@@ -69,51 +69,91 @@ export function TopBar({ state, cb }: { state: TopState; cb: TopCallbacks }) {
 
   const suggestions = useMemo(() => {
     const q = value.trim().toLowerCase()
-    const items: { kind: string; title: string; sub: string; url: string }[] = []
+    type Item = { kind: string; title: string; sub: string; url: string }
+    const items: Item[] = []
+    const seen = new Set<string>()
+    // 跳转包装链接（l.meta.ai、l.facebook.com、google /url、bing ck 等）
+    // 不是用户要去的页面，直接过滤，不进建议。
+    const isRedirectWrapper = (url: string) => {
+      try {
+        const u = new URL(url)
+        const host = u.hostname.replace(/^www\./, '')
+        if (['l.meta.ai', 'l.facebook.com', 'lm.facebook.com', 'l.instagram.com',
+          'out.reddit.com', 't.co', 'go.microsoft.com', 'r.jina.ai'].includes(host)) return true
+        if (/^(www\.)?google\./.test(u.hostname) && u.pathname === '/url') return true
+        if (host === 'bing.com' && u.pathname.startsWith('/ck/')) return true
+        if ((u.searchParams.has('u') || u.searchParams.has('url') || u.searchParams.has('target'))
+          && /^https?%3A/i.test(u.search.slice(1).split('=').slice(1).join('='))) return true
+        return false
+      } catch { return true }
+    }
+    // 去重键：同标题 + 同站点合并（google.com.hk 与 google.com 的
+    // 同名搜索页只留一条）；无标题时按规范化 URL 合并。
+    const normHost = (url: string) => {
+      const h = hostOf(url).replace(/^www\./, '').toLowerCase()
+      if (/^google\.[a-z.]+$/.test(h)) return 'google'
+      if (/^bing\.[a-z.]+$/.test(h)) return 'bing'
+      return h
+    }
+    const cleanTitle = (title: string, url: string) => {
+      const t = (title || '').trim()
+      // 标题是原始长 URL 时不用它，显示域名更干净
+      if (!t || /^https?:\/\//i.test(t) || t === url) return hostOf(url)
+      return t
+    }
+    const push = (it: Item) => {
+      if (items.length >= 8 || !it.url || isRedirectWrapper(it.url)) return
+      const title = cleanTitle(it.title, it.url)
+      const key = `${title.toLowerCase()}|${normHost(it.url)}`
+      const urlKey = it.url.replace(/^https?:\/\/(www\.)?/i, '').replace(/\/$/, '').toLowerCase()
+      if (seen.has(key) || seen.has(urlKey)) return
+      seen.add(key); seen.add(urlKey)
+      items.push({ ...it, title, sub: it.sub || hostOf(it.url) })
+    }
+    const match = (title: string, url: string) =>
+      !q || title.toLowerCase().includes(q) || hostOf(url).toLowerCase().includes(q)
     const looksUrl = /^https?:\/\//i.test(value.trim()) || /^[\w-]+(\.[\w-]+)+(:\d+)?(\/\S*)?$/.test(value.trim())
     if (q && looksUrl) {
-      items.push({ kind: '直达', title: value.trim(), sub: hostOf(toUrl(value, s.engine)), url: toUrl(value, s.engine) })
+      push({ kind: '直达', title: hostOf(toUrl(value, s.engine)), sub: value.trim(), url: toUrl(value, s.engine) })
     } else if (q) {
       items.push({
         kind: s.engine === 'google' ? 'Google 搜索' : 'Bing 搜索',
         title: value.trim(), sub: '', url: toUrl(value, s.engine),
       })
     }
-    // 同步历史记录开启后，搜索建议里出现本机 Chrome/Edge 历史
+    // 空输入只显示最近常用（最近打开 + 历史），最多 5 条不刷屏；
+    // 有输入时历史 / 书签 / 最近打开去重后最多凑满 8 条。
+    const limit = q ? 8 : 5
+    for (const t of state.recent) {
+      if (items.length >= limit || !t.url) continue
+      if (match(t.title, t.url)) push({ kind: '最近打开', title: t.title, sub: hostOf(t.url), url: t.url })
+    }
     if (s.syncHistory || s.msSyncHistory) {
       for (const h of state.browserSync.history) {
-        if (items.length >= 8) break
+        if (items.length >= limit) break
         if (h.source === 'chrome' && !s.syncHistory) continue
         if (h.source === 'edge' && !s.msSyncHistory) continue
-        if (!q || h.title.toLowerCase().includes(q) || h.url.toLowerCase().includes(q)) {
-          if (!items.some((i) => i.url === h.url)) {
-            items.push({
-              kind: h.source === 'chrome' ? 'Chrome 历史' : 'Edge 历史',
-              title: h.title, sub: hostOf(h.url), url: h.url,
-            })
-          }
+        if (match(h.title, h.url)) {
+          push({
+            kind: h.source === 'chrome' ? 'Chrome 历史' : 'Edge 历史',
+            title: h.title, sub: hostOf(h.url), url: h.url,
+          })
         }
       }
     }
-    const all = [
-      ...flattenBookmarks(state.bookmarks?.chrome || []).map((b) => ({ ...b, src: 'Google 书签' })),
-      ...flattenBookmarks(state.bookmarks?.edge || []).map((b) => ({ ...b, src: 'Microsoft 收藏' })),
-    ]
-    for (const b of all) {
-      if (items.length >= 7) break
-      if (!q || b.name.toLowerCase().includes(q) || b.url.toLowerCase().includes(q)) {
-        items.push({ kind: '书签', title: b.name, sub: b.path || hostOf(b.url), url: b.url })
-      }
-    }
-    for (const t of state.recent) {
-      if (items.length >= 8 || !t.url) continue
-      if (!q || t.title.toLowerCase().includes(q) || t.url.toLowerCase().includes(q)) {
-        if (!items.some((i) => i.url === t.url)) {
-          items.push({ kind: '最近打开', title: t.title, sub: hostOf(t.url), url: t.url })
+    if (q) {
+      const all = [
+        ...flattenBookmarks(state.bookmarks?.chrome || []),
+        ...flattenBookmarks(state.bookmarks?.edge || []),
+      ]
+      for (const b of all) {
+        if (items.length >= 8) break
+        if (match(b.name, b.url)) {
+          push({ kind: '书签', title: b.name, sub: b.path || hostOf(b.url), url: b.url })
         }
       }
     }
-    return items
+    return items.slice(0, q ? 8 : 5)
   }, [value, state.bookmarks, state.recent, state.browserSync.history, s.engine, s.syncHistory, s.msSyncHistory])
 
   const open = focused && suggestions.length > 0
@@ -221,16 +261,19 @@ export function TopBar({ state, cb }: { state: TopState; cb: TopCallbacks }) {
           title={s.bookmarkPinned ? '书签行已固定常显，点击取消固定（恢复自动隐藏）' : '固定书签行常显'}
           aria-pressed={s.bookmarkPinned}
           data-testid="bookmark-pin"
-          onClick={() => cb.togglePin(!s.bookmarkPinned)}
-          className="btn shrink-0 border"
+          data-no-drag="1"
+          onMouseDown={(e) => e.stopPropagation()}
+          onClick={(e) => { e.stopPropagation(); cb.togglePin(!s.bookmarkPinned) }}
+          className="flex h-8 shrink-0 items-center justify-center gap-1 rounded-lg border px-2"
           style={s.bookmarkPinned
-            ? { background: 'var(--text)', color: 'var(--panel-solid)', borderColor: 'var(--text)' }
-            : { background: 'var(--panel)', borderColor: 'var(--border)' }}
+            ? { background: 'var(--text)', color: 'var(--panel-solid)', borderColor: 'var(--text)', minWidth: 32 }
+            : { background: 'var(--panel)', color: 'var(--text-2)', borderColor: 'var(--border)', minWidth: 32 }}
         >
-          <svg width="17" height="17" viewBox="0 0 24 24" fill={s.bookmarkPinned ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill={s.bookmarkPinned ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round" style={{ pointerEvents: 'none' }}>
             <path d="M12.6 2.6 21.4 11.4a2 2 0 0 1 0 2.8l-7.2 7.2a2 2 0 0 1-2.8 0L2.6 12.6A2 2 0 0 1 2 11.2V4a2 2 0 0 1 2-2h7.2a2 2 0 0 1 1.4.6Z" />
-            <circle cx="7.5" cy="7.5" r="1.6" fill={s.bookmarkPinned ? 'var(--text)' : 'currentColor'} stroke="none" />
+            <circle cx="7.5" cy="7.5" r="1.6" fill={s.bookmarkPinned ? 'var(--panel-solid)' : 'currentColor'} stroke="none" />
           </svg>
+          {s.bookmarkPinned && <span className="text-[12px] font-semibold" style={{ pointerEvents: 'none' }}>已固定</span>}
         </button>
         <button
           onClick={() => cb.openSettings('账号与同步')}
