@@ -561,7 +561,8 @@ fn make_content_builder(
 fn bring_overlay_front(app: &AppHandle, rect: (f64, f64, f64, f64)) {
     // tauri::Webview 没有 hwnd()：枚举主窗口子 HWND，按矩形匹配
     // overlay（逻辑坐标 × 缩放），SetWindowPos 提至最前盖住内容层。
-    use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
     use windows::Win32::Graphics::Gdi::ClientToScreen;
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumChildWindows, GetWindowRect, SetWindowPos, HWND_TOP, SWP_NOACTIVATE,
